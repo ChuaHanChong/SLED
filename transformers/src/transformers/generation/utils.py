@@ -1439,6 +1439,7 @@ class GenerationMixin:
         candidate_premature_layers: Optional[List[int]] = None,
         relative_top: Optional[float] = 0.1,
         relative_top_value: Optional[float] = None,
+        en_alpha: Optional[float] = 0.0,
         contrastive_decoding: Optional[bool] = None,
         student_model=None,
         streamer: Optional["BaseStreamer"] = None,
@@ -1800,6 +1801,7 @@ class GenerationMixin:
                 evolution_lower_bound=evolution_lower_bound,
                 evolution_rate=evolution_rate,
                 evolution_scale=evolution_scale,
+                en_alpha=en_alpha,
                 **model_kwargs,
             )
 
@@ -2853,6 +2855,7 @@ class GenerationMixin:
             base_layer: Optional[int] = None,
             candidate_premature_layers: Optional[List[int]] = None,
             relative_top: float = 0.1,
+            en_alpha: float = 0.0,
             logits_processor: Optional[LogitsProcessorList] = None,
             stopping_criteria: Optional[StoppingCriteriaList] = None,
             max_length: Optional[int] = None,
@@ -3113,7 +3116,27 @@ class GenerationMixin:
                 new_output_logits[:, -1, :] = hidden_states_seq_i_new.unsqueeze(dim=0)
                 next_token_logits = new_output_logits[:, -1, :]
 
-
+                if en_alpha and en_alpha > 0.0 and candidate_premature_layers is not None and len(candidate_premature_layers) > 0:
+                    with torch.no_grad():
+                        # Mature-layer log-probs at current step for masking
+                        final_logits_i = dict_outputs[mature_layer][0, -1, :].log_softmax(dim=-1)
+                        if relative_top and relative_top > 0.0:
+                            thresh = final_logits_i.max() + torch.log(torch.tensor(relative_top, device=final_logits_i.device, dtype=final_logits_i.dtype))
+                            keep_mask = final_logits_i >= thresh
+                            false_idx = torch.nonzero(~keep_mask, as_tuple=False).squeeze()
+                            if false_idx.dim() == 0:
+                                false_idx = false_idx.unsqueeze(0)
+                            sl = torch.stack([dict_outputs[i][0, -1, :] for i in candidate_premature_layers], dim=0)  # [L, V]
+                            dist = sl[:, false_idx].permute(1, 0)  # [V_sub, L]
+                            probs = torch.softmax(dist, dim=1)
+                            entropy = torch.distributions.Categorical(probs=probs, validate_args=False).entropy().to(next_token_logits.dtype)  # [V_sub]
+                            next_token_logits[0, false_idx] += en_alpha * (-entropy)
+                        else:
+                            sl = torch.stack([dict_outputs[i][0, -1, :] for i in candidate_premature_layers], dim=0)  # [L, V]
+                            dist = sl.permute(1, 0)  # [V, L]
+                            probs = torch.softmax(dist, dim=1)
+                            entropy = torch.distributions.Categorical(probs=probs, validate_args=False).entropy().to(next_token_logits.dtype)  # [V]
+                            next_token_logits[0, :] += en_alpha * (-entropy)
 
             next_tokens_scores = logits_processor(input_ids, next_token_logits)
 
