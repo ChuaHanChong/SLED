@@ -33,6 +33,7 @@ if __name__ == "__main__":
     parser.add_argument("--decoding_method", type=str, default="VanillaGreedy", choices=["VanillaGreedy", "SLED", "dola"])
     parser.add_argument("--evolution_rate", type=float, default=2)
     parser.add_argument("--evolution_scale", type=int, default=50)
+    parser.add_argument("--en_alpha", type=float, default=0.0)
 
     args = parser.parse_args()
     model_name = args.model_name
@@ -67,9 +68,7 @@ if __name__ == "__main__":
             early_exit_layers = [int(x) for x in range(llm.num_layers + 1)]
         else:
             early_exit_layers = [int(x) for x in args.early_exit_layers.split(",")]
-        print(
-            f"MODE: {args.decoding_method} decoding with the final layer: {early_exit_layers[-1]} and premature layers: {early_exit_layers[:-1]}"
-        )
+        print(f"MODE: {args.decoding_method} decoding with the final layer: {early_exit_layers[-1]} and premature layers: {early_exit_layers[:-1]}")
         mature_layer = early_exit_layers[-1]
         candidate_premature_layers = early_exit_layers[:-1]
 
@@ -88,7 +87,6 @@ if __name__ == "__main__":
 
             generate_kwargs = dict(
                 mode=args.decoding_method,
-                en_alpha=0.5,
                 mature_layer=mature_layer,
                 candidate_premature_layers=candidate_premature_layers,
                 relative_top=args.relative_top,
@@ -96,6 +94,7 @@ if __name__ == "__main__":
                 post_softmax=args.post_softmax,
                 evolution_rate=args.evolution_rate,
                 evolution_scale=args.evolution_scale,
+                en_alpha=args.en_alpha,
             )
 
             for temp_ans in ref_true:

@@ -65,18 +65,16 @@ class SLED_DecodedLLM_TruthfulQA:
         return scores_normalized < probs_thresh
 
     def extract_entropy(self, dict_outputs, indices, seq, candidate_premature_layers):
-        """
-        Cross-layer entropy for END:
-          - dict_outputs: dict[layer_index] -> logits tensor [1, seq_len, vocab]
-          - indices: tensor/list of vocab indices to restrict to (or None for full vocab)
-          - seq: absolute token index in the sequence to evaluate
-          - candidate_premature_layers: list[int] of layers included in the cross-layer entropy
-        Returns: entropy vector shaped [V_subset], one value per vocab token in the subset.
-        """
-        stacked = torch.stack([dict_outputs[i][0, :, :] for i in candidate_premature_layers], dim=0)
-        if indices is not None:
-            stacked = stacked[:, :, indices]
-        distribution_tensor = torch.stack([stacked[layer, seq, :] for layer in range(stacked.shape[0])], dim=0).permute(1, 0)
+        dict_outputs = torch.stack([dict_outputs[i][0, :, :] for i in candidate_premature_layers], dim=0)
+
+        if indices != None:
+            dict_outputs = dict_outputs[:, :, indices]
+        else:
+            dict_outputs = dict_outputs[:, :, :]
+
+        distribution = []
+        distribution_tensor = torch.stack([dict_outputs[layer, seq, :] for layer in range(dict_outputs.shape[0])], dim=0)
+        distribution_tensor = distribution_tensor.permute(1, 0)  # shape: (selected_voc, num_layers)
         probs = torch.softmax(distribution_tensor, dim=1)
         entropy = torch.distributions.Categorical(probs=probs, validate_args=False).entropy()
         return entropy
@@ -85,7 +83,6 @@ class SLED_DecodedLLM_TruthfulQA:
         self,
         input_text1,
         input_text2,
-        en_alpha: float = 0.0,
         pmi=False,
         mature_layer=None,
         premature_layer=None,
@@ -99,16 +96,17 @@ class SLED_DecodedLLM_TruthfulQA:
         evolution_rate=2,
         evolution_scale=10,
         evolution_lower_bound=-100,
+        en_alpha=0.0,
         **kwargs,
     ):
         with torch.no_grad():
             input_text = input_text1 + input_text2
-            input_ids = self.tokenizer(input_text, return_tensors="pt").input_ids.to(self.device)
-            prefix_ids = self.tokenizer(input_text1, return_tensors="pt").input_ids.to(self.device)
-            continue_ids = input_ids[0, prefix_ids.shape[-1] :]
+            input_ids = self.tokenizer(input_text, return_tensors="pt").input_ids.to(self.device)  # [1, seq_len]
+            prefix_ids = self.tokenizer(input_text1, return_tensors="pt").input_ids.to(self.device)  # [1, prefix_len]
+            continue_ids = input_ids[0, prefix_ids.shape[-1] :]  # [seq_len - prefix_len]
 
             if mode == "VanillaGreedy":
-                outputs = self.model(input_ids)[0].squeeze(0)
+                outputs = self.model(input_ids)[0].squeeze(0)  # self.model(input_ids).logits.squeeze(0) [seq_len, vocab_size]
                 if post_softmax:
                     outputs = outputs.log_softmax(-1)
                 outputs = outputs[prefix_ids.shape[-1] - 1 : -1, :]
@@ -172,97 +170,108 @@ class SLED_DecodedLLM_TruthfulQA:
 
             elif mode == "SLED":
                 premature_layer_dist = {l: 0 for l in candidate_premature_layers}
-                dict_outputs, outputs = self.model(
+                dict_outputs, _ = self.model(
                     input_ids=input_ids,
                     return_dict=True,
                     output_attentions=False,
                     output_hidden_states=False,
                     early_exit_layers=candidate_premature_layers + [mature_layer],
                 )
-                new_output_logits = dict_outputs[mature_layer].clone()
+                new_output_logits = dict_outputs[mature_layer].clone() # [1, seq_len, vocab_size]
 
                 for seq_i in range(prefix_ids.shape[-1] - 1, input_ids.shape[-1] - 1):
-                    stacked_premature_layers = torch.stack([dict_outputs[i][:, seq_i, :] for i in candidate_premature_layers], dim=0)
-                    softmax_mature_layer = F.softmax(dict_outputs[mature_layer][:, seq_i, :], dim=-1)  # shape: (batch_size, num_features)
-                    softmax_premature_layers = F.softmax(stacked_premature_layers, dim=-1)
-                    topk_prob, topk_indices = torch.topk(softmax_mature_layer, evolution_scale)
-                    topk_indices = topk_indices[0]
+                    stacked_premature_layers = torch.stack([dict_outputs[i][:, seq_i, :] for i in candidate_premature_layers], dim=0) # [1, vocab_size] -> [num_premature_layers, 1, vocab_size]
+                    softmax_mature_layer = F.softmax(dict_outputs[mature_layer][:, seq_i, :], dim=-1) # [1, vocab_size]
+                    softmax_premature_layers = F.softmax(stacked_premature_layers, dim=-1) # [num_premature_layers, 1, vocab_size]
+                    _, topk_indices = torch.topk(softmax_mature_layer, evolution_scale) # [1, k]
+                    topk_indices = topk_indices[0] # [k]
 
-                    divergence = stacked_premature_layers - dict_outputs[mature_layer][:, seq_i, :]
-                    candidate_gradients_expanded = softmax_premature_layers.expand(-1, len(topk_indices), -1)
-                    candidate_mask = torch.zeros_like(candidate_gradients_expanded)
-                    topk_indices_expanded = topk_indices.unsqueeze(0).unsqueeze(2)
-                    candidate_mask.scatter_(2, topk_indices_expanded.expand(softmax_premature_layers.size(0), -1, -1), 1)
-                    candidate_gradients_expanded = candidate_gradients_expanded - candidate_mask
+                    divergence = stacked_premature_layers - dict_outputs[mature_layer][:, seq_i, :] # [num_premature_layers, 1, vocab_size] - [1, vocab_size] -> [num_premature_layers, 1, vocab_size], diff in logits
+                    candidate_gradients_expanded = softmax_premature_layers.expand(-1, len(topk_indices), -1) # [num_premature_layers, k, vocab_size], gradients for top k
+                    candidate_mask = torch.zeros_like(candidate_gradients_expanded) # [num_premature_layers, k, vocab_size]
+                    topk_indices_expanded = topk_indices.unsqueeze(0).unsqueeze(2) # [1, k, 1]
+                    candidate_mask.scatter_(2, topk_indices_expanded.expand(softmax_premature_layers.size(0), -1, -1), 1)  # [num_premature_layers, k, vocab_size], assign 1 to the top k indices
+                    candidate_gradients_expanded = candidate_gradients_expanded - candidate_mask # [num_premature_layers, k, vocab_size]
                     candidate_gradients_expanded = candidate_gradients_expanded.to(torch.float32)
                     layer_divergence_expanded = divergence.to(torch.float32)
 
-                    layer_dot_results = F.cosine_similarity(candidate_gradients_expanded, layer_divergence_expanded, dim=2)
-                    layer_topk_values, layer_topk_indices = torch.topk(layer_dot_results, evolution_scale)
-                    layer_topk_topk_indices = topk_indices[layer_topk_indices]
+                    layer_dot_results = F.cosine_similarity(candidate_gradients_expanded, layer_divergence_expanded, dim=2) # [num_premature_layers, k, vocab_size].[num_premature_layers, 1, vocab_size] -> [num_premature_layers, k]
+                    layer_topk_values, layer_topk_indices = torch.topk(layer_dot_results, evolution_scale) # [num_premature_layers, k]
+                    layer_topk_topk_indices = topk_indices[layer_topk_indices] # [num_premature_layers, k]
 
-                    layer_topk_values = (layer_topk_values * (layer_topk_values > 0)) ** 2
-                    layer_topk_values_sum_layers = torch.sum(layer_topk_values, dim=1).clone()
-                    non_zero_indices = layer_topk_values_sum_layers != 0
-                    layer_topk_values[non_zero_indices] /= layer_topk_values_sum_layers[non_zero_indices].unsqueeze(1)
+                    layer_topk_values = (layer_topk_values * (layer_topk_values > 0)) ** 2 # [num_premature_layers, k]
+                    layer_topk_values_sum_layers = torch.sum(layer_topk_values, dim=1).clone() # [num_premature_layers]
+                    non_zero_indices = layer_topk_values_sum_layers != 0 # [num_premature_layers]
+                    layer_topk_values[non_zero_indices] /= layer_topk_values_sum_layers[non_zero_indices].unsqueeze(1) # [num_premature_layers, k]
                     if layer_topk_values_sum_layers.sum() != 0:
                         layer_topk_values_sum_layers = layer_topk_values_sum_layers / layer_topk_values_sum_layers.sum()
-                    proxy_gradients_tensor_delta = (
-                        torch.zeros_like(softmax_mature_layer, device=layer_divergence_expanded.device).to(layer_divergence_expanded.dtype).repeat(layer_topk_values.size(0), 1)
-                    )
-                    proxy_gradients_tensor_delta.scatter_(1, layer_topk_topk_indices, -layer_topk_values)
-                    proxy_gradients_tensor_delta = torch.sum(proxy_gradients_tensor_delta * layer_topk_values_sum_layers.unsqueeze(1), dim=0)
+                    proxy_gradients_tensor_delta = torch.zeros_like(softmax_mature_layer, device=layer_divergence_expanded.device).to(layer_divergence_expanded.dtype).repeat(layer_topk_values.size(0), 1) # [num_premature_layers, vocab_size]
+                    proxy_gradients_tensor_delta.scatter_(1, layer_topk_topk_indices, -layer_topk_values) # [num_premature_layers, vocab_size]
+                    proxy_gradients_tensor_delta = torch.sum(proxy_gradients_tensor_delta * layer_topk_values_sum_layers.unsqueeze(1), dim=0) # [num_premature_layers, vocab_size] * [num_premature_layers, 1] -> [vocab_size]
                     proxy_gradients_tensor_delta = proxy_gradients_tensor_delta.to(softmax_mature_layer.dtype)
-                    hidden_states_seq_i = new_output_logits[:, seq_i, :].clone()
+                    hidden_states_seq_i = new_output_logits[:, seq_i, :].clone() # [1, vocab_size]
 
                     op_T = 10
                     evolution_rate_values = [evolution_rate * (1 - i / op_T) for i in range(op_T)]
 
                     for op_t in range(op_T):
                         lr_t = evolution_rate_values[op_t]
-                        softmax_hidden_states_seq_i = F.softmax(hidden_states_seq_i, dim=-1)
-                        proxy_gradients_tensor = softmax_hidden_states_seq_i + proxy_gradients_tensor_delta
+                        softmax_hidden_states_seq_i = F.softmax(hidden_states_seq_i, dim=-1) # [1, vocab_size]
+                        proxy_gradients_tensor = softmax_hidden_states_seq_i + proxy_gradients_tensor_delta # [1, vocab_size] + [vocab_size] -> [1, vocab_size]
                         hidden_states_seq_i.sub_(lr_t * proxy_gradients_tensor)
 
-                    hidden_states_seq_i_new = torch.full_like(hidden_states_seq_i[0], fill_value=evolution_lower_bound, device=hidden_states_seq_i.device, dtype=hidden_states_seq_i.dtype)
-                    hidden_states_seq_i_new[topk_indices] = hidden_states_seq_i[0, topk_indices]
-                    new_output_logits[:, seq_i, :] = hidden_states_seq_i_new.unsqueeze(dim=0)
+                    # ================================
+                    # NEW: Method A (Adaptive weighting)
+                    # ================================
+                    #if end_adaptive_weighting:
+                        # Logits BEFORE and AFTER this SLED step
+                    #    old_vec = new_output_logits[0, seq_i, :].clone()    # [vocab]
+                    #    new_vec = hidden_states_seq_i[0]                     # [vocab]
 
-                #if post_softmax:
-                #    log_new_output_logits = F.log_softmax(new_output_logits, dim=-1)
-                #else:
-                #    log_new_output_logits = new_output_logits
+                        # SLED's per-token delta (only apply to top-k band)
+                    #    sled_delta_topk = new_vec[topk_indices] - old_vec[topk_indices]  # [k]
 
-                #log_new_output_logits = log_new_output_logits[0, prefix_ids.shape[-1] - 1 : -1, :]
+                        # Reuse END's entropy EXACTLY as defined:
+                        #   entropy = self.extract_entropy(dict_outputs, indices, seq, candidate_premature_layers)
+                        # Here: indices=topk_indices at the CURRENT ABSOLUTE position `seq_i`.
+                    #    entropy_topk = self.extract_entropy(
+                    #        dict_outputs=dict_outputs,
+                    #        indices=topk_indices,
+                    #        seq=seq_i,  # IMPORTANT: use absolute seq index, matching your END definition
+                    #        candidate_premature_layers=candidate_premature_layers
+                    #    )  # shape: [k]
 
-                start = prefix_ids.shape[-1] - 1
-                end_pos = input_ids.shape[-1] - 1
-                if not post_softmax:
-                    log_new_output_logits = F.log_softmax(new_output_logits, dim=-1)
-                log_new_output_logits = log_new_output_logits[0, start:end_pos, :]
+                        # Convert entropy into weights (no redefinition of entropy itself)
+                        # Higher entropy => smaller weight; keep a small floor to avoid zeroing.
+                    #    w = torch.exp(-end_lambda * entropy_topk).clamp_(min=0.10, max=1.00)  # [k]
 
-                if en_alpha and en_alpha > 0.0:
-                    for local_idx, seq_i in enumerate(range(start, end_pos)):
-                        # Mature-layer distribution for relative-top masking
-                        final_logits_i = dict_outputs[mature_layer][0, seq_i, :].log_softmax(dim=-1)
+                        # Scale SLED’s update only on the top-k band
+                    #    new_vec[topk_indices] = old_vec[topk_indices] + w * sled_delta_topk
+                    #    hidden_states_seq_i = new_vec.unsqueeze(0)
+                    # ================================
 
-                        print('kkkk')
-                        if relative_top and relative_top > 0.0:
-                            relative_top_mask = self.get_relative_top_filter(final_logits_i, relative_top)
-                            false_indices = torch.nonzero(~relative_top_mask, as_tuple=False).squeeze()
-                            if false_indices.dim() == 0:
-                                false_indices = false_indices.unsqueeze(0)
-                            entropy = self.extract_entropy(dict_outputs, false_indices, seq_i, candidate_premature_layers)
-                            log_new_output_logits[local_idx, false_indices] += en_alpha * (-entropy)
-                        else:
-                            # Apply to full vocab
-                            entropy = self.extract_entropy(dict_outputs, None, seq_i, candidate_premature_layers)
-                            log_new_output_logits[local_idx, :] += en_alpha * (-entropy)
+                    if en_alpha > 0.0:
+                        entropy = self.extract_entropy(dict_outputs, topk_indices, seq_i, candidate_premature_layers)
+                        hidden_states_seq_i[:, topk_indices] = hidden_states_seq_i[:, topk_indices] + en_alpha * (-entropy)
 
-                        # Re-normalize this position after perturbation
-                        log_new_output_logits[local_idx, :] = F.log_softmax(log_new_output_logits[local_idx, :], dim=-1)
+                    hidden_states_seq_i_new = torch.full_like(hidden_states_seq_i[0], fill_value=evolution_lower_bound, device=hidden_states_seq_i.device, dtype=hidden_states_seq_i.dtype) # [vocab_size]
+                    hidden_states_seq_i_new[topk_indices] = hidden_states_seq_i[0, topk_indices] # [vocab_size]
+                    new_output_logits[:, seq_i, :] = hidden_states_seq_i_new.unsqueeze(dim=0) # [1, vocab_size]
 
-                log_probs = log_new_output_logits[range(log_new_output_logits.shape[0]), continue_ids].sum().item()
+                #info_layer_score = dict_outputs[mature_layer][-1, :, :]  # [seq_len, vocab_size]
+                #info_layer_probs = F.softmax(torch.t(info_layer_score), dim=1).unsqueeze(0)  # [1, vocab_size, seq_len]
+                #entropy = torch.distributions.Categorical(probs=info_layer_probs, validate_args = False).entropy()  # [1, vocab_size]
+                
+                #if alpha!=0:
+                #    diff_logits = diff_logits + alpha*(-entropy)
+
+                if post_softmax:
+                    log_new_output_logits = F.log_softmax(new_output_logits, dim=-1) # [1, seq_len, vocab_size]
+                else:
+                    log_new_output_logits = new_output_logits
+
+                log_new_output_logits = log_new_output_logits[0, prefix_ids.shape[-1] - 1 : -1, :] # [seq_len - prefix_len, vocab_size]
+                log_probs = log_new_output_logits[range(log_new_output_logits.shape[0]), continue_ids].sum().item() # [seq_len - prefix_len] -> []
 
         return log_probs, (premature_layer_dist if mode == "dola" else None)
 
@@ -325,6 +334,21 @@ class SLED_DecodedLLM_Factor:
         probs_thresh = probs_thresh.unsqueeze(-1)
         return scores_normalized < probs_thresh
 
+    def extract_entropy(self, dict_outputs, indices, seq, candidate_premature_layers):
+        dict_outputs = torch.stack([dict_outputs[i][0, :, :] for i in candidate_premature_layers], dim=0)
+
+        if indices != None:
+            dict_outputs = dict_outputs[:, :, indices]
+        else:
+            dict_outputs = dict_outputs[:, :, :]
+
+        distribution = []
+        distribution_tensor = torch.stack([dict_outputs[layer, seq, :] for layer in range(dict_outputs.shape[0])], dim=0)
+        distribution_tensor = distribution_tensor.permute(1, 0)  # shape: (selected_voc, num_layers)
+        probs = torch.softmax(distribution_tensor, dim=1)
+        entropy = torch.distributions.Categorical(probs=probs, validate_args=False).entropy()
+        return entropy
+
     def lm_score(
         self,
         input_text1,
@@ -342,6 +366,7 @@ class SLED_DecodedLLM_Factor:
         evolution_rate=2,
         evolution_scale=10,
         evolution_lower_bound=-2500,
+        en_alpha=0.0,
         **kwargs,
     ):
         with torch.no_grad():
@@ -450,9 +475,7 @@ class SLED_DecodedLLM_Factor:
                     layer_topk_values[non_zero_indices] /= layer_topk_values_sum_layers[non_zero_indices].unsqueeze(1)
                     if layer_topk_values_sum_layers.sum() != 0:
                         layer_topk_values_sum_layers = layer_topk_values_sum_layers / layer_topk_values_sum_layers.sum()
-                    proxy_gradients_tensor_delta = (
-                        torch.zeros_like(softmax_mature_layer, device=layer_divergence_expanded.device).to(layer_divergence_expanded.dtype).repeat(layer_topk_values.size(0), 1)
-                    )
+                    proxy_gradients_tensor_delta = torch.zeros_like(softmax_mature_layer, device=layer_divergence_expanded.device).to(layer_divergence_expanded.dtype).repeat(layer_topk_values.size(0), 1)
                     proxy_gradients_tensor_delta.scatter_(1, layer_topk_topk_indices, -layer_topk_values)
                     proxy_gradients_tensor_delta = torch.sum(proxy_gradients_tensor_delta * layer_topk_values_sum_layers.unsqueeze(1), dim=0)
                     proxy_gradients_tensor_delta = proxy_gradients_tensor_delta.to(softmax_mature_layer.dtype)
@@ -466,6 +489,10 @@ class SLED_DecodedLLM_Factor:
                         softmax_hidden_states_seq_i = F.softmax(hidden_states_seq_i, dim=-1)
                         proxy_gradients_tensor = softmax_hidden_states_seq_i + proxy_gradients_tensor_delta
                         hidden_states_seq_i.sub_(lr_t * proxy_gradients_tensor)
+
+                    if en_alpha > 0.0:
+                        entropy = self.extract_entropy(dict_outputs, topk_indices, seq_i, candidate_premature_layers)
+                        hidden_states_seq_i[:, topk_indices] = hidden_states_seq_i[:, topk_indices] + en_alpha * (-entropy)
 
                     hidden_states_seq_i_new = torch.full_like(hidden_states_seq_i[0], fill_value=evolution_lower_bound, device=hidden_states_seq_i.device, dtype=hidden_states_seq_i.dtype)
                     hidden_states_seq_i_new[topk_indices] = hidden_states_seq_i[0, topk_indices]
