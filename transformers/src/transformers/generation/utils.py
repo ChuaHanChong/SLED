@@ -127,6 +127,8 @@ class GreedySearchDecoderOnlyOutput(ModelOutput):
     hidden_states: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
     past_key_values: Optional[Tuple[Tuple[Tuple[torch.FloatTensor]]]] = None
     premature_layer_dist: Optional[Dict[int, int]] = None
+    # NOTE:
+    adjust_scores: Optional[Tuple[torch.FloatTensor]] = None
 
 
 @dataclass
@@ -211,7 +213,6 @@ class ContrastiveSearchDecoderOnlyOutput(ModelOutput):
     attentions: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
     hidden_states: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
     past_key_values: Optional[Tuple[Tuple[Tuple[torch.FloatTensor]]]] = None
-
 
 
 @dataclass
@@ -1439,7 +1440,6 @@ class GenerationMixin:
         candidate_premature_layers: Optional[List[int]] = None,
         relative_top: Optional[float] = 0.1,
         relative_top_value: Optional[float] = None,
-        en_alpha: Optional[float] = 0.0,
         contrastive_decoding: Optional[bool] = None,
         student_model=None,
         streamer: Optional["BaseStreamer"] = None,
@@ -1449,6 +1449,11 @@ class GenerationMixin:
         evolution_rate:Optional[float] = None,
         evolution_scale:Optional[int] = None,
         evolution_lower_bound: Optional[float] = None,
+        alpha: Optional[float] = 0.0,
+        activation_decoding: Optional[bool] = None,
+        info_layer: Optional[int] = None,
+        return_adjust_scores:Optional[bool] = None,
+        end_decoding: Optional[bool] = None,
         **kwargs,
     ) -> Union[GenerateOutput, torch.LongTensor]:
         r"""
@@ -1689,7 +1694,6 @@ class GenerationMixin:
             )
 
         # 8. prepare distribution pre_processing samplers
-
         prepared_logits_processor = self._get_logits_processor(
             generation_config=generation_config,
             input_ids_seq_length=input_ids_length,
@@ -1705,6 +1709,7 @@ class GenerationMixin:
         prepared_stopping_criteria = self._get_stopping_criteria(
             generation_config=generation_config, stopping_criteria=stopping_criteria
         )
+
         # 10. go into different generation modes
         if generation_mode == GenerationMode.ASSISTED_GENERATION:
             if generation_config.num_return_sequences > 1:
@@ -1744,45 +1749,59 @@ class GenerationMixin:
                 **model_kwargs,
             )
 
-        if generation_mode == GenerationMode.GREEDY_SEARCH and dola_decoding:
+        elif generation_mode == GenerationMode.GREEDY_SEARCH and dola_decoding:
             if generation_config.num_return_sequences > 1:
                 raise ValueError(
                     f"num_return_sequences has to be 1, but is {generation_config.num_return_sequences} when doing"
                     " greedy search."
                 )
+
             # 11. run greedy search
-            return self.dola_greedy_decode(
-                input_ids,
-                logits_processor=prepared_logits_processor,
-                stopping_criteria=prepared_stopping_criteria,
-                pad_token_id=generation_config.pad_token_id,
-                eos_token_id=generation_config.eos_token_id,
-                output_scores=generation_config.output_scores,
-                return_dict_in_generate=generation_config.return_dict_in_generate,
-                synced_gpus=synced_gpus,
-                mature_layer=mature_layer,
-                base_layer=base_layer,
-                candidate_premature_layers=candidate_premature_layers,
-                relative_top=relative_top,
-                streamer=streamer,
-                **model_kwargs,
-            )
-
-
-
-
-
-
-
-
+            if activation_decoding:
+                return self.activation_dola_greedy_decode(
+                    input_ids,
+                    logits_processor=prepared_logits_processor,
+                    stopping_criteria=prepared_stopping_criteria,
+                    pad_token_id=generation_config.pad_token_id,
+                    eos_token_id=generation_config.eos_token_id,
+                    output_scores=generation_config.output_scores,
+                    return_dict_in_generate=generation_config.return_dict_in_generate,
+                    synced_gpus=synced_gpus,
+                    mature_layer=mature_layer,
+                    base_layer=base_layer,
+                    candidate_premature_layers=candidate_premature_layers,
+                    relative_top=relative_top,
+                    streamer=streamer,
+                    alpha=alpha,
+                    info_layer=info_layer,
+                    return_adjust_scores=return_adjust_scores,
+                    **model_kwargs,
+                )
+            else:
+                return self.dola_greedy_decode(
+                    input_ids,
+                    logits_processor=prepared_logits_processor,
+                    stopping_criteria=prepared_stopping_criteria,
+                    pad_token_id=generation_config.pad_token_id,
+                    eos_token_id=generation_config.eos_token_id,
+                    output_scores=generation_config.output_scores,
+                    return_dict_in_generate=generation_config.return_dict_in_generate,
+                    synced_gpus=synced_gpus,
+                    mature_layer=mature_layer,
+                    base_layer=base_layer,
+                    candidate_premature_layers=candidate_premature_layers,
+                    relative_top=relative_top,
+                    streamer=streamer,
+                    **model_kwargs,
+                )
 
         elif generation_mode == GenerationMode.GREEDY_SEARCH and sled_decoding:
-
             if generation_config.num_return_sequences > 1:
                 raise ValueError(
                     f"num_return_sequences has to be 1, but is {generation_config.num_return_sequences} when doing"
                     " greedy search."
                 )
+
             # 11. run greedy search
             return self.sled_greedy_decode(
                 input_ids,
@@ -1801,12 +1820,67 @@ class GenerationMixin:
                 evolution_lower_bound=evolution_lower_bound,
                 evolution_rate=evolution_rate,
                 evolution_scale=evolution_scale,
-                en_alpha=en_alpha,
+                alpha=alpha,
+                activation_decoding=activation_decoding,
+                info_layer=info_layer,
+                return_adjust_scores=return_adjust_scores,
+                end_decoding=end_decoding,
                 **model_kwargs,
             )
 
+        elif generation_mode == GenerationMode.GREEDY_SEARCH and activation_decoding:
+            if generation_config.num_return_sequences > 1:
+                raise ValueError(
+                    f"num_return_sequences has to be 1, but is {generation_config.num_return_sequences} when doing"
+                    " greedy search."
+                )
 
+            # 11. run greedy search
+            return self.activation_greedy_decode(
+                input_ids,
+                logits_processor=prepared_logits_processor,
+                stopping_criteria=prepared_stopping_criteria,
+                pad_token_id=generation_config.pad_token_id,
+                eos_token_id=generation_config.eos_token_id,
+                output_scores=generation_config.output_scores,
+                return_dict_in_generate=generation_config.return_dict_in_generate,
+                synced_gpus=synced_gpus,
+                mature_layer=mature_layer,
+                base_layer=base_layer,
+                candidate_premature_layers=candidate_premature_layers,
+                relative_top=relative_top,
+                streamer=streamer,
+                alpha=alpha,
+                info_layer=info_layer,
+                return_adjust_scores=return_adjust_scores,
+                **model_kwargs,
+            )
 
+        elif generation_mode == GenerationMode.GREEDY_SEARCH and end_decoding:
+            if generation_config.num_return_sequences > 1:
+                raise ValueError(
+                    f"num_return_sequences has to be 1, but is {generation_config.num_return_sequences} when doing"
+                    " greedy search."
+                )
+
+            # 11. run greedy search
+            return self.end_greedy_decode(
+                input_ids,
+                logits_processor=prepared_logits_processor,
+                stopping_criteria=prepared_stopping_criteria,
+                pad_token_id=generation_config.pad_token_id,
+                eos_token_id=generation_config.eos_token_id,
+                output_scores=generation_config.output_scores,
+                return_dict_in_generate=generation_config.return_dict_in_generate,
+                synced_gpus=synced_gpus,
+                mature_layer=mature_layer,
+                base_layer=base_layer,
+                candidate_premature_layers=candidate_premature_layers,
+                relative_top=relative_top,
+                streamer=streamer,
+                alpha=alpha,
+                **model_kwargs,
+            )
 
         elif generation_mode == GenerationMode.GREEDY_SEARCH:
             # 11. run greedy search
@@ -2514,6 +2588,16 @@ class GenerationMixin:
         scores_normalized[scores_normalized < probs_thresh] = filter_value
         return scores_normalized
 
+    def get_relative_top_filter(self, scores: torch.FloatTensor, relative_top: float = 0.1, min_tokens_to_keep: int = 1):
+        scores_normalized = scores.log_softmax(dim=-1) 
+        sorted_logits, sorted_indices = torch.sort(scores_normalized, descending=True)
+        min_thresh = sorted_logits[..., min_tokens_to_keep-1] 
+        probs_max = torch.max(scores_normalized, dim=-1).values
+        probs_thresh = probs_max + np.log(relative_top)
+        probs_thresh = torch.min(min_thresh, probs_thresh)
+        probs_thresh = probs_thresh.unsqueeze(-1)
+        return scores_normalized < probs_thresh
+
     def dola_greedy_decode(
             self,
             input_ids: torch.LongTensor,
@@ -2672,8 +2756,6 @@ class GenerationMixin:
 
         this_peer_finished = False  # used by synced_gpus only
 
-
-
         if base_layer is not None and candidate_premature_layers is None:
             early_exit_layers = [base_layer, mature_layer]
             num_base_layers = 1
@@ -2709,8 +2791,6 @@ class GenerationMixin:
                 output_hidden_states=output_hidden_states,
                 early_exit_layers=early_exit_layers,
             )
-
-
 
             if synced_gpus and this_peer_finished:
                 continue  # don't waste resources running the code we don't need
@@ -2769,9 +2849,6 @@ class GenerationMixin:
                 next_token_logits = logits
 
             next_tokens_scores = logits_processor(input_ids, next_token_logits)
-
-
-
 
             # Store scores, attentions and hidden_states when required
             if return_dict_in_generate:
@@ -2846,8 +2923,6 @@ class GenerationMixin:
         else:
             return input_ids
 
-
-
     def sled_greedy_decode(
             self,
             input_ids: torch.LongTensor,
@@ -2855,7 +2930,6 @@ class GenerationMixin:
             base_layer: Optional[int] = None,
             candidate_premature_layers: Optional[List[int]] = None,
             relative_top: float = 0.1,
-            en_alpha: float = 0.0,
             logits_processor: Optional[LogitsProcessorList] = None,
             stopping_criteria: Optional[StoppingCriteriaList] = None,
             max_length: Optional[int] = None,
@@ -2870,6 +2944,411 @@ class GenerationMixin:
             evolution_rate: Optional[float] = None,
             evolution_scale: Optional[int] = None,
             evolution_lower_bound: Optional[float] = None,
+            alpha: Optional[float] = 0.0,
+            end_decoding: Optional[bool] = False,
+            activation_decoding: Optional[bool] = False,
+            info_layer: Optional[int] = None,
+            return_adjust_scores: Optional[bool] = None,
+            **model_kwargs,
+    ) -> Union[GreedySearchOutput, torch.LongTensor]:
+        r"""
+        Generates sequences of token ids for models with a language modeling head using **greedy decoding** and can be
+        used for text-decoder, text-to-text, speech-to-text, and vision-to-text models.
+
+        <Tip warning={true}>
+
+        In most cases, you do not need to call [`~generation.GenerationMixin.greedy_search`] directly. Use generate()
+        instead. For an overview of generation strategies and code examples, check the [following
+        guide](../generation_strategies).
+
+        </Tip>
+
+
+        Parameters:
+            input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+                The sequence used as a prompt for the generation.
+            logits_processor (`LogitsProcessorList`, *optional*):
+                An instance of [`LogitsProcessorList`]. List of instances of class derived from [`LogitsProcessor`]
+                used to modify the prediction scores of the language modeling head applied at each generation step.
+            stopping_criteria (`StoppingCriteriaList`, *optional*):
+                An instance of [`StoppingCriteriaList`]. List of instances of class derived from [`StoppingCriteria`]
+                used to tell if the generation loop should stop.
+
+            max_length (`int`, *optional*, defaults to 20):
+                **DEPRECATED**. Use `logits_processor` or `stopping_criteria` directly to cap the number of generated
+                tokens. The maximum length of the sequence to be generated.
+            pad_token_id (`int`, *optional*):
+                The id of the *padding* token.
+            eos_token_id (`Union[int, List[int]]`, *optional*):
+                The id of the *end-of-sequence* token. Optionally, use a list to set multiple *end-of-sequence* tokens.
+            output_attentions (`bool`, *optional*, defaults to `False`):
+                Whether or not to return the attentions tensors of all attention layers. See `attentions` under
+                returned tensors for more details.
+            output_hidden_states (`bool`, *optional*, defaults to `False`):
+                Whether or not to return the hidden states of all layers. See `hidden_states` under returned tensors
+                for more details.
+            output_scores (`bool`, *optional*, defaults to `False`):
+                Whether or not to return the prediction scores. See `scores` under returned tensors for more details.
+            return_dict_in_generate (`bool`, *optional*, defaults to `False`):
+                Whether or not to return a [`~utils.ModelOutput`] instead of a plain tuple.
+            synced_gpus (`bool`, *optional*, defaults to `False`):
+                Whether to continue running the while loop until max_length (needed for ZeRO stage 3)
+            streamer (`BaseStreamer`, *optional*):
+                Streamer object that will be used to stream the generated sequences. Generated tokens are passed
+                through `streamer.put(token_ids)` and the streamer is responsible for any further processing.
+            model_kwargs:
+                Additional model specific keyword arguments will be forwarded to the `forward` function of the model.
+                If model is an encoder-decoder model the kwargs should include `encoder_outputs`.
+
+        Return:
+            [`~generation.GreedySearchDecoderOnlyOutput`], [`~generation.GreedySearchEncoderDecoderOutput`] or
+            `torch.LongTensor`: A `torch.LongTensor` containing the generated tokens (default behaviour) or a
+            [`~generation.GreedySearchDecoderOnlyOutput`] if `model.config.is_encoder_decoder=False` and
+            `return_dict_in_generate=True` or a [`~generation.GreedySearchEncoderDecoderOutput`] if
+            `model.config.is_encoder_decoder=True`.
+
+        Examples:
+
+        ```python
+        >>> from transformers import (
+        ...     AutoTokenizer,
+        ...     AutoModelForCausalLM,
+        ...     LogitsProcessorList,
+        ...     MinLengthLogitsProcessor,
+        ...     StoppingCriteriaList,
+        ...     MaxLengthCriteria,
+        ... )
+
+        >>> tokenizer = AutoTokenizer.from_pretrained("gpt2")
+        >>> model = AutoModelForCausalLM.from_pretrained("gpt2")
+
+        >>> # set pad_token_id to eos_token_id because GPT2 does not have a PAD token
+        >>> model.generation_config.pad_token_id = model.generation_config.eos_token_id
+
+        >>> input_prompt = "It might be possible to"
+        >>> input_ids = tokenizer(input_prompt, return_tensors="pt").input_ids
+
+        >>> # instantiate logits processors
+        >>> logits_processor = LogitsProcessorList(
+        ...     [
+        ...         MinLengthLogitsProcessor(10, eos_token_id=model.generation_config.eos_token_id),
+        ...     ]
+        ... )
+        >>> stopping_criteria = StoppingCriteriaList([MaxLengthCriteria(max_length=20)])
+
+        >>> outputs = model.greedy_search(
+        ...     input_ids, logits_processor=logits_processor, stopping_criteria=stopping_criteria
+        ... )
+
+        >>> tokenizer.batch_decode(outputs, skip_special_tokens=True)
+        ["It might be possible to get a better understanding of the nature of the problem, but it's not"]
+        ```"""
+        # init values
+        logits_processor = logits_processor if logits_processor is not None else LogitsProcessorList()
+        stopping_criteria = stopping_criteria if stopping_criteria is not None else StoppingCriteriaList()
+        if max_length is not None:
+            warnings.warn(
+                "`max_length` is deprecated in this function, use"
+                " `stopping_criteria=StoppingCriteriaList([MaxLengthCriteria(max_length=max_length)])` instead.",
+                UserWarning,
+            )
+            stopping_criteria = validate_stopping_criteria(stopping_criteria, max_length)
+        pad_token_id = pad_token_id if pad_token_id is not None else self.generation_config.pad_token_id
+        eos_token_id = eos_token_id if eos_token_id is not None else self.generation_config.eos_token_id
+        if isinstance(eos_token_id, int):
+            eos_token_id = [eos_token_id]
+        eos_token_id_tensor = torch.tensor(eos_token_id).to(input_ids.device) if eos_token_id is not None else None
+        output_scores = output_scores if output_scores is not None else self.generation_config.output_scores
+        output_attentions = (
+            output_attentions if output_attentions is not None else self.generation_config.output_attentions
+        )
+        output_hidden_states = (
+            output_hidden_states if output_hidden_states is not None else self.generation_config.output_hidden_states
+        )
+        return_dict_in_generate = (
+            return_dict_in_generate
+            if return_dict_in_generate is not None
+            else self.generation_config.return_dict_in_generate
+        )
+
+        # init attention / hidden states / scores tuples
+        scores = () if (return_dict_in_generate and output_scores) else None
+        before = () if (return_dict_in_generate) else None  # NOTE: Only for activation decoding
+        decoder_attentions = () if (return_dict_in_generate and output_attentions) else None
+        cross_attentions = () if (return_dict_in_generate and output_attentions) else None
+        decoder_hidden_states = () if (return_dict_in_generate and output_hidden_states) else None
+        # NOTE: add entropy or other metrics into the return dict
+        adjust_scores = () if (return_dict_in_generate and output_scores) else None  # NOTE: Only for activation decoding
+
+        # if model is an encoder-decoder, retrieve encoder attention weights and hidden states
+        if return_dict_in_generate and self.config.is_encoder_decoder:
+            encoder_attentions = model_kwargs["encoder_outputs"].get("attentions") if output_attentions else None
+            encoder_hidden_states = (
+                model_kwargs["encoder_outputs"].get("hidden_states") if output_hidden_states else None
+            )
+
+        # keep track of which sequences are already finished
+        unfinished_sequences = torch.ones(input_ids.shape[0], dtype=torch.long, device=input_ids.device)
+
+        this_peer_finished = False  # used by synced_gpus only
+
+        if base_layer is not None and candidate_premature_layers is None:
+            early_exit_layers = [base_layer, mature_layer]
+            num_base_layers = 1
+            premature_layer_dist = {}
+        elif candidate_premature_layers is not None:
+            early_exit_layers = candidate_premature_layers + [mature_layer]
+            num_base_layers = len(candidate_premature_layers)
+            premature_layer_dist = {l: 0 for l in candidate_premature_layers}
+        else:
+            raise ValueError("You must specify either `base_layer` or `candidate_premature_layers`")
+
+        while True:
+            if synced_gpus:
+                # Under synced_gpus the `forward` call must continue until all gpus complete their sequence.
+                # The following logic allows an early break if all peers finished generating their sequence
+                this_peer_finished_flag = torch.tensor(0.0 if this_peer_finished else 1.0).to(input_ids.device)
+                # send 0.0 if we finished, 1.0 otherwise
+                dist.all_reduce(this_peer_finished_flag, op=dist.ReduceOp.SUM)
+                # did all peers finish? the reduced sum will be 0.0 then
+                if this_peer_finished_flag.item() == 0.0:
+                    break
+
+            # prepare model inputs
+            model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
+
+            # forward pass to get next token
+            dict_outputs, outputs = self(
+                **model_inputs,
+                return_dict=True,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+                early_exit_layers=early_exit_layers,
+            )
+
+            if synced_gpus and this_peer_finished:
+                continue  # don't waste resources running the code we don't need
+            if base_layer is not None:
+                base_logits = dict_outputs[base_layer][:, -1, :]
+                final_logits = dict_outputs[mature_layer][:, -1, :]
+                if relative_top > 0.0:
+                    final_logits = self.relative_top_filter(final_logits, relative_top)
+                    base_logits = base_logits.log_softmax(dim=-1)
+                    mask = final_logits[0] < -1e3
+                    base_logits[0][mask] = -1e3
+
+                logits = final_logits - base_logits
+                next_token_logits = logits
+            else:
+                new_output_logits = dict_outputs[mature_layer].clone()
+
+                stacked_premature_layers = torch.stack([dict_outputs[i][:, -1, :] for i in candidate_premature_layers],
+                                                       dim=0)
+                softmax_mature_layer = F.softmax(dict_outputs[mature_layer][:, -1, :],
+                                                 dim=-1)
+                softmax_premature_layers = F.softmax(stacked_premature_layers,
+                                                     dim=-1)
+                topk_prob, topk_indices = torch.topk(softmax_mature_layer, evolution_scale)
+                topk_indices = topk_indices[0]
+
+                divergence = stacked_premature_layers - dict_outputs[mature_layer][:, -1, :]
+                candidate_gradients_expanded = softmax_premature_layers.expand(-1, len(topk_indices), -1)
+                candidate_mask = torch.zeros_like(candidate_gradients_expanded)
+                topk_indices_expanded = topk_indices.unsqueeze(0).unsqueeze(2)
+                candidate_mask.scatter_(2, topk_indices_expanded.expand(softmax_premature_layers.size(0), -1, -1), 1)
+
+                candidate_gradients_expanded = candidate_gradients_expanded - candidate_mask
+                candidate_gradients_expanded = candidate_gradients_expanded.to(torch.float32)
+                layer_divergence_expanded = divergence.to(torch.float32)
+
+                layer_dot_results = F.cosine_similarity(candidate_gradients_expanded, layer_divergence_expanded, dim=2)
+                layer_topk_values, layer_topk_indices = torch.topk(layer_dot_results, evolution_scale)
+                layer_topk_topk_indices = topk_indices[layer_topk_indices]
+
+                layer_topk_values = (layer_topk_values * (layer_topk_values > 0)) ** 2
+                layer_topk_values_sum_layers = torch.sum(layer_topk_values, dim=1).clone()
+                non_zero_indices = layer_topk_values_sum_layers != 0
+                layer_topk_values[non_zero_indices] /= layer_topk_values_sum_layers[non_zero_indices].unsqueeze(1)
+                if layer_topk_values_sum_layers.sum() != 0:
+                    layer_topk_values_sum_layers = layer_topk_values_sum_layers / layer_topk_values_sum_layers.sum()
+                proxy_gradients_tensor_delta = torch.zeros_like(softmax_mature_layer,
+                                                                device=layer_divergence_expanded.device).to(
+                    layer_divergence_expanded.dtype).repeat(layer_topk_values.size(0), 1)
+                proxy_gradients_tensor_delta.scatter_(1, layer_topk_topk_indices, -layer_topk_values)
+                proxy_gradients_tensor_delta = torch.sum(
+                    proxy_gradients_tensor_delta * layer_topk_values_sum_layers.unsqueeze(1), dim=0)
+                proxy_gradients_tensor_delta = proxy_gradients_tensor_delta.to(softmax_mature_layer.dtype)
+                hidden_states_seq_i = new_output_logits[:, -1, :].clone()
+
+                op_T = 1
+                evolution_rate_scheduler = [evolution_rate * (1 - i / op_T) for i in range(op_T)]
+                for op_t in range(op_T):
+                    er_t = evolution_rate_scheduler[op_t]
+                    # Compute softmax only once and update it iteratively if necessary
+                    softmax_hidden_states_seq_i = F.softmax(hidden_states_seq_i, dim=-1)
+                    proxy_gradients_tensor = softmax_hidden_states_seq_i + proxy_gradients_tensor_delta
+                    # In-place update to reduce memory overhead
+                    hidden_states_seq_i.sub_(er_t * proxy_gradients_tensor)
+
+                if end_decoding and alpha > 0.0:
+                    sl = torch.stack([dict_outputs[i][:, -1, :] for i in candidate_premature_layers], dim=1)  # [B, L, V]
+                    dist = sl[:, :, topk_indices].permute(0, 2, 1)  # [B, V, L]
+                    probs = torch.softmax(dist, dim=2)
+                    entropy = torch.distributions.Categorical(probs=probs, validate_args=False).entropy()  # [B, V]
+                    hidden_states_seq_i[:, topk_indices] = hidden_states_seq_i[:, topk_indices] + alpha * (-entropy)
+
+                hidden_states_seq_i_new = torch.full_like(hidden_states_seq_i[0], fill_value=evolution_lower_bound, device=hidden_states_seq_i.device, dtype=hidden_states_seq_i.dtype)
+                hidden_states_seq_i_new[topk_indices] = hidden_states_seq_i[0, topk_indices]
+                new_output_logits[:, -1, :] = hidden_states_seq_i_new.unsqueeze(dim=0)
+                next_token_logits = new_output_logits[:, -1, :]
+
+                #if alpha!=0:
+                #   info_layer_score = dict_outputs[mature_layer][-1, :, :]  # [seq_len, vocab_size]
+                #   info_layer_probs = F.softmax(torch.t(info_layer_score), dim=1).unsqueeze(0)  # [1, vocab_size, seq_len]
+                #   entropy = torch.distributions.Categorical(probs=info_layer_probs, validate_args = False).entropy()  # [1, vocab_size]
+                #    next_token_logits = next_token_logits + alpha*(-entropy)
+
+
+                ###################################################################### 
+                ########################## ENTROPY STRATEGY ##########################
+                # we only consider the relation between every generated token and all the input sequence tokens
+                # to reduce the inference computation cost, we compute every token's (in total 32000) relation to the input token only once, and use them for all the generated tokens 
+
+                if activation_decoding:
+                    final_logits = dict_outputs[mature_layer][:, -1, :]
+                    if relative_top > 0.0:
+                        final_logits = self.relative_top_filter(final_logits, relative_top)
+                        mask = final_logits[0] < -1e3
+                        index_nontop = torch.argwhere(mask).squeeze()
+
+                    #TODO: for all strategies except for 'entropy', we need to use the info_layer scores
+                    if len(before) == 0: # the token is the first generated token
+                        info_layer_score=dict_outputs[info_layer][-1, :, :] # [num_token_in_question, len_token_lib] -> e.g. [62, 32000]
+                        before = (info_layer_score,)
+
+                        # compute entropy of the info layer
+                        info_layer_probs = F.softmax(torch.t(info_layer_score), dim=1).unsqueeze(0) # info_layer_score: [num_token_in_question, len_token_lib] -> e.g. [1, 250, 32000]
+                        entropy = torch.distributions.Categorical(probs=info_layer_probs, validate_args = False).entropy() #[1,32000]
+                    elif len(before) >= 1:
+                        info_layer_score = before[0] # [num_token_in_question, len_token_lib] -> e.g. [62, 32000]
+
+                    # we compute the adjust_score to calibrate the original score
+                    adjust_score = None
+
+                    # mask those tokens whose logits smaller than 1e-3 -> do not change these token's logits
+                    final_entropy = entropy.scatter(1, index_nontop.unsqueeze(0), float("Inf")) 
+
+                    # use the entropy computed before
+                    if alpha != 0:
+                        next_token_logits = next_token_logits + alpha * (-final_entropy)
+
+                    adjust_score = -final_entropy
+
+                ########################## ENTROPY STRATEGY END ##########################
+                ##########################################################################
+
+            next_tokens_scores = logits_processor(input_ids, next_token_logits)
+
+            if return_dict_in_generate:
+                if output_scores:
+                    scores += (next_tokens_scores,)
+                if output_attentions:
+                    decoder_attentions += (
+                        (outputs.decoder_attentions,) if self.config.is_encoder_decoder else (outputs.attentions,)
+                    )
+                    if self.config.is_encoder_decoder:
+                        cross_attentions += (outputs.cross_attentions,)
+
+                if output_hidden_states:
+                    decoder_hidden_states += (
+                        (outputs.decoder_hidden_states,)
+                        if self.config.is_encoder_decoder
+                        else (outputs.hidden_states,)
+                    )
+                # NOTE: add entropy or other metrics into the return dict
+                if return_adjust_scores:
+                    adjust_scores += (adjust_score,)
+
+            # argmax
+            next_tokens = torch.argmax(next_tokens_scores, dim=-1)
+
+            # finished sentences should have their next token be a padding token
+            if eos_token_id is not None:
+                if pad_token_id is None:
+                    raise ValueError("If `eos_token_id` is defined, make sure that `pad_token_id` is defined.")
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+
+            # update generated ids, model inputs, and length for next step
+            input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+
+
+            if streamer is not None:
+                streamer.put(next_tokens.cpu())
+            model_kwargs = self._update_model_kwargs_for_generation(
+                outputs, model_kwargs, is_encoder_decoder=self.config.is_encoder_decoder
+            )
+
+            # if eos_token was found in one sentence, set sentence to finished
+            if eos_token_id_tensor is not None:
+                unfinished_sequences = unfinished_sequences.mul(
+                    next_tokens.tile(eos_token_id_tensor.shape[0], 1).ne(eos_token_id_tensor.unsqueeze(1)).prod(dim=0)
+                )
+
+                # stop when each sentence is finished
+                if unfinished_sequences.max() == 0:
+                    this_peer_finished = True
+
+            if stopping_criteria(input_ids, scores):
+                this_peer_finished = True
+
+            if this_peer_finished and not synced_gpus:
+                break
+
+        if streamer is not None:
+            streamer.end()
+
+        if return_dict_in_generate:
+            if self.config.is_encoder_decoder:
+                return GreedySearchEncoderDecoderOutput(
+                    sequences=input_ids,
+                    scores=scores,
+                    encoder_attentions=encoder_attentions,
+                    encoder_hidden_states=encoder_hidden_states,
+                    decoder_attentions=decoder_attentions,
+                    cross_attentions=cross_attentions,
+                    decoder_hidden_states=decoder_hidden_states,
+                    past_key_values=model_kwargs.get("past_key_values"),
+                )
+            else:
+                return GreedySearchDecoderOnlyOutput(
+                    sequences=input_ids,
+                    scores=scores,
+                    attentions=decoder_attentions,
+                    hidden_states=decoder_hidden_states,
+                    past_key_values=model_kwargs.get("past_key_values"),
+                )
+        else:
+            return input_ids
+
+    def end_greedy_decode(
+            self,
+            input_ids: torch.LongTensor,
+            mature_layer: int,
+            base_layer: Optional[int] = None,
+            candidate_premature_layers: Optional[List[int]] = None,
+            relative_top: float = 0.1,
+            logits_processor: Optional[LogitsProcessorList] = None,
+            stopping_criteria: Optional[StoppingCriteriaList] = None,
+            max_length: Optional[int] = None,
+            pad_token_id: Optional[int] = None,
+            eos_token_id: Optional[Union[int, List[int]]] = None,
+            output_attentions: Optional[bool] = None,
+            output_hidden_states: Optional[bool] = None,
+            output_scores: Optional[bool] = None,
+            return_dict_in_generate: Optional[bool] = None,
+            synced_gpus: Optional[bool] = False,
+            streamer: Optional["BaseStreamer"] = None,
+            alpha: Optional[float] = 0.0,
             **model_kwargs,
     ) -> Union[GreedySearchOutput, torch.LongTensor]:
         r"""
@@ -3035,8 +3514,6 @@ class GenerationMixin:
             # prepare model inputs
             model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
 
-
-
             # forward pass to get next token
             dict_outputs, outputs = self(
                 **model_inputs,
@@ -3045,7 +3522,6 @@ class GenerationMixin:
                 output_hidden_states=output_hidden_states,
                 early_exit_layers=early_exit_layers,
             )
-
 
             if synced_gpus and this_peer_finished:
                 continue  # don't waste resources running the code we don't need
@@ -3061,86 +3537,52 @@ class GenerationMixin:
                 logits = final_logits - base_logits
                 next_token_logits = logits
             else:
-                new_output_logits = dict_outputs[mature_layer].clone()
+                final_logits = dict_outputs[mature_layer][0, -1, :] # Original
+                #final_logits = dict_outputs[mature_layer][:, -1, :] 
 
-                stacked_premature_layers = torch.stack([dict_outputs[i][:, -1, :] for i in candidate_premature_layers],
-                                                       dim=0)
-                softmax_mature_layer = F.softmax(dict_outputs[mature_layer][:, -1, :],
-                                                 dim=-1)
-                softmax_premature_layers = F.softmax(stacked_premature_layers,
-                                                     dim=-1)
-                topk_prob, topk_indices = torch.topk(softmax_mature_layer, evolution_scale)
-                topk_indices = topk_indices[0]
+                if relative_top > 0.0:
+                    relative_top_mask = self.get_relative_top_filter(final_logits, relative_top)
 
-                divergence = stacked_premature_layers - dict_outputs[mature_layer][:, -1, :]
-                candidate_gradients_expanded = softmax_premature_layers.expand(-1, len(topk_indices), -1)
-                candidate_mask = torch.zeros_like(candidate_gradients_expanded)
-                topk_indices_expanded = topk_indices.unsqueeze(0).unsqueeze(2)
-                candidate_mask.scatter_(2, topk_indices_expanded.expand(softmax_premature_layers.size(0), -1, -1), 1)
+                    false_indices = torch.nonzero(relative_top_mask == False, as_tuple=False).squeeze()
+                    if false_indices.dim() == 0:
+                        false_indices = false_indices.unsqueeze(0)
 
-                candidate_gradients_expanded = candidate_gradients_expanded - candidate_mask
-                candidate_gradients_expanded = candidate_gradients_expanded.to(torch.float32)
-                layer_divergence_expanded = divergence.to(torch.float32)
+                    indices_values = false_indices.view(-1).cpu().numpy()
 
-                layer_dot_results = F.cosine_similarity(candidate_gradients_expanded, layer_divergence_expanded, dim=2)
-                layer_topk_values, layer_topk_indices = torch.topk(layer_dot_results, evolution_scale)
-                layer_topk_topk_indices = topk_indices[layer_topk_indices]
+                    sl_dict_outputs = torch.stack([dict_outputs[i][0, -1, :] for i in candidate_premature_layers],dim=0)
+                    #sl_dict_outputs = torch.stack([dict_outputs[i][:, -1, :] for i in candidate_premature_layers],dim=0)             
+                    sl_dict_outputs = sl_dict_outputs[:, indices_values]
 
-                layer_topk_values = (layer_topk_values * (layer_topk_values > 0)) ** 2
-                layer_topk_values_sum_layers = torch.sum(layer_topk_values, dim=1).clone()
-                non_zero_indices = layer_topk_values_sum_layers != 0
-                layer_topk_values[non_zero_indices] /= layer_topk_values_sum_layers[non_zero_indices].unsqueeze(1)
-                if layer_topk_values_sum_layers.sum() != 0:
-                    layer_topk_values_sum_layers = layer_topk_values_sum_layers / layer_topk_values_sum_layers.sum()
-                proxy_gradients_tensor_delta = torch.zeros_like(softmax_mature_layer,
-                                                                device=layer_divergence_expanded.device).to(
-                    layer_divergence_expanded.dtype).repeat(layer_topk_values.size(0), 1)
-                proxy_gradients_tensor_delta.scatter_(1, layer_topk_topk_indices, -layer_topk_values)
-                proxy_gradients_tensor_delta = torch.sum(
-                    proxy_gradients_tensor_delta * layer_topk_values_sum_layers.unsqueeze(1), dim=0)
-                proxy_gradients_tensor_delta = proxy_gradients_tensor_delta.to(softmax_mature_layer.dtype)
-                hidden_states_seq_i = new_output_logits[:, -1, :].clone()
+                    distribution_tensor = sl_dict_outputs.permute(1, 0)  # Skipped, and check
+                    #distribution_tensor = sl_dict_outputs.permute(0, 2, 1) # shape: (selected_voc, num_layers)
+                    probs = torch.softmax(distribution_tensor, dim=1)
+                    #probs = torch.softmax(distribution_tensor, dim=2)
+                    entropy = torch.distributions.Categorical(probs=probs, validate_args=False).entropy()
+                    entropy = entropy.unsqueeze(dim=0)  # Skipped, and check
+                    false_indices = false_indices.unsqueeze(dim=0)  # Skipped, and check
 
-                op_T = 1
-                evolution_rate_scheduler = [evolution_rate * (1 - i / op_T) for i in range(op_T)]
-                for op_t in range(op_T):
-                    er_t = evolution_rate_scheduler[op_t]
-                    # Compute softmax only once and update it iteratively if necessary
-                    softmax_hidden_states_seq_i = F.softmax(hidden_states_seq_i, dim=-1)
-                    proxy_gradients_tensor = softmax_hidden_states_seq_i + proxy_gradients_tensor_delta
-                    # In-place update to reduce memory overhead
-                    hidden_states_seq_i.sub_(er_t * proxy_gradients_tensor)
+                    final_logits[false_indices] = final_logits[false_indices] + alpha * (-entropy)
+                    final_logits = final_logits.unsqueeze(dim=0)  # Skipped, and check
+                    next_token_logits = final_logits           
 
-                hidden_states_seq_i_new = torch.full_like(hidden_states_seq_i[0], fill_value=evolution_lower_bound, device=hidden_states_seq_i.device, dtype=hidden_states_seq_i.dtype)
-                hidden_states_seq_i_new[topk_indices] = hidden_states_seq_i[0, topk_indices]
-                new_output_logits[:, -1, :] = hidden_states_seq_i_new.unsqueeze(dim=0)
-                next_token_logits = new_output_logits[:, -1, :]
+                else:
+                    sl_dict_outputs = torch.stack([dict_outputs[i][0, -1, :] for i in candidate_premature_layers],dim=0)
+                    #sl_dict_outputs = torch.stack([dict_outputs[i][:, -1, :] for i in candidate_premature_layers],dim=0)
 
-                if en_alpha and en_alpha > 0.0 and candidate_premature_layers is not None and len(candidate_premature_layers) > 0:
-                    with torch.no_grad():
-                        # Mature-layer log-probs at current step for masking
-                        final_logits_i = dict_outputs[mature_layer][0, -1, :].log_softmax(dim=-1)
-                        if relative_top and relative_top > 0.0:
-                            thresh = final_logits_i.max() + torch.log(torch.tensor(relative_top, device=final_logits_i.device, dtype=final_logits_i.dtype))
-                            keep_mask = final_logits_i >= thresh
-                            false_idx = torch.nonzero(~keep_mask, as_tuple=False).squeeze()
-                            if false_idx.dim() == 0:
-                                false_idx = false_idx.unsqueeze(0)
-                            sl = torch.stack([dict_outputs[i][0, -1, :] for i in candidate_premature_layers], dim=0)  # [L, V]
-                            dist = sl[:, false_idx].permute(1, 0)  # [V_sub, L]
-                            probs = torch.softmax(dist, dim=1)
-                            entropy = torch.distributions.Categorical(probs=probs, validate_args=False).entropy().to(next_token_logits.dtype)  # [V_sub]
-                            next_token_logits[0, false_idx] += en_alpha * (-entropy)
-                        else:
-                            sl = torch.stack([dict_outputs[i][0, -1, :] for i in candidate_premature_layers], dim=0)  # [L, V]
-                            dist = sl.permute(1, 0)  # [V, L]
-                            probs = torch.softmax(dist, dim=1)
-                            entropy = torch.distributions.Categorical(probs=probs, validate_args=False).entropy().to(next_token_logits.dtype)  # [V]
-                            next_token_logits[0, :] += en_alpha * (-entropy)
+                    distribution_tensor = sl_dict_outputs.permute(1, 0)  # Skipped, and check
+                    #distribution_tensor = sl_dict_outputs.permute(0, 2, 1) # shape: (selected_voc, num_layers)
+                    probs = torch.softmax(distribution_tensor, dim=1)
+                    #probs = torch.softmax(distribution_tensor, dim=2)
+                    entropy = torch.distributions.Categorical(probs=probs, validate_args=False).entropy()
+                    entropy = entropy.unsqueeze(dim=0)  # Skipped, and check
+
+                    final_logits = final_logits + alpha * (-entropy)
+                    #final_logits = final_logits.unsqueeze(dim=0)  # Skipped, and check
+                    next_token_logits = final_logits   
 
             next_tokens_scores = logits_processor(input_ids, next_token_logits)
 
-
+            # Store scores, attentions and hidden_states when required
             if return_dict_in_generate:
                 if output_scores:
                     scores += (next_tokens_scores,)
@@ -3161,11 +3603,6 @@ class GenerationMixin:
             # argmax
             next_tokens = torch.argmax(next_tokens_scores, dim=-1)
 
-
-
-
-
-
             # finished sentences should have their next token be a padding token
             if eos_token_id is not None:
                 if pad_token_id is None:
@@ -3174,8 +3611,6 @@ class GenerationMixin:
 
             # update generated ids, model inputs, and length for next step
             input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
-
-
             if streamer is not None:
                 streamer.put(next_tokens.cpu())
             model_kwargs = self._update_model_kwargs_for_generation(
@@ -3188,16 +3623,12 @@ class GenerationMixin:
                     next_tokens.tile(eos_token_id_tensor.shape[0], 1).ne(eos_token_id_tensor.unsqueeze(1)).prod(dim=0)
                 )
 
-                # stop when each sentence is finished
-                if unfinished_sequences.max() == 0:
+            # stop when each sentence is finished, or if we exceed the maximum length
+            if unfinished_sequences.max() == 0 or stopping_criteria(input_ids, scores):
+                if not synced_gpus:
+                    break
+                else:
                     this_peer_finished = True
-
-
-            if stopping_criteria(input_ids, scores):
-                this_peer_finished = True
-
-            if this_peer_finished and not synced_gpus:
-                break
 
         if streamer is not None:
             streamer.end()
@@ -3212,7 +3643,6 @@ class GenerationMixin:
                     decoder_attentions=decoder_attentions,
                     cross_attentions=cross_attentions,
                     decoder_hidden_states=decoder_hidden_states,
-                    past_key_values=model_kwargs.get("past_key_values"),
                 )
             else:
                 return GreedySearchDecoderOnlyOutput(
@@ -3220,11 +3650,720 @@ class GenerationMixin:
                     scores=scores,
                     attentions=decoder_attentions,
                     hidden_states=decoder_hidden_states,
-                    past_key_values=model_kwargs.get("past_key_values"),
+                    premature_layer_dist=premature_layer_dist,
                 )
         else:
             return input_ids
 
+    def activation_greedy_decode(
+        self,
+        input_ids: torch.LongTensor,
+        mature_layer: int,
+        base_layer: Optional[int] = None,
+        candidate_premature_layers: Optional[List[int]] = None,
+        relative_top: float = 0.1,
+        logits_processor: Optional[LogitsProcessorList] = None,
+        stopping_criteria: Optional[StoppingCriteriaList] = None,
+        max_length: Optional[int] = None,
+        pad_token_id: Optional[int] = None,
+        eos_token_id: Optional[Union[int, List[int]]] = None,
+        output_attentions: Optional[bool] = None,
+        output_hidden_states: Optional[bool] = None,
+        output_scores: Optional[bool] = None,
+        return_dict_in_generate: Optional[bool] = None,
+        synced_gpus: Optional[bool] = False,
+        streamer: Optional["BaseStreamer"] = None,
+        alpha:Optional[float] = None,
+        info_layer:Optional[int] = None,
+        return_adjust_scores:Optional[bool] = None,
+        **model_kwargs,
+    ) -> Union[GreedySearchOutput, torch.LongTensor]:
+        r"""
+        Generates sequences of token ids for models with a language modeling head using **greedy decoding** and can be
+        used for text-decoder, text-to-text, speech-to-text, and vision-to-text models.
+
+        <Tip warning={true}>
+
+        In most cases, you do not need to call [`~generation.GenerationMixin.greedy_search`] directly. Use generate()
+        instead. For an overview of generation strategies and code examples, check the [following
+        guide](../generation_strategies).
+
+        </Tip>
+
+
+        Parameters:
+            input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+                The sequence used as a prompt for the generation.
+            logits_processor (`LogitsProcessorList`, *optional*):
+                An instance of [`LogitsProcessorList`]. List of instances of class derived from [`LogitsProcessor`]
+                used to modify the prediction scores of the language modeling head applied at each generation step.
+            stopping_criteria (`StoppingCriteriaList`, *optional*):
+                An instance of [`StoppingCriteriaList`]. List of instances of class derived from [`StoppingCriteria`]
+                used to tell if the generation loop should stop.
+
+            max_length (`int`, *optional*, defaults to 20):
+                **DEPRECATED**. Use `logits_processor` or `stopping_criteria` directly to cap the number of generated
+                tokens. The maximum length of the sequence to be generated.
+            pad_token_id (`int`, *optional*):
+                The id of the *padding* token.
+            eos_token_id (`Union[int, List[int]]`, *optional*):
+                The id of the *end-of-sequence* token. Optionally, use a list to set multiple *end-of-sequence* tokens.
+            output_attentions (`bool`, *optional*, defaults to `False`):
+                Whether or not to return the attentions tensors of all attention layers. See `attentions` under
+                returned tensors for more details.
+            output_hidden_states (`bool`, *optional*, defaults to `False`):
+                Whether or not to return the hidden states of all layers. See `hidden_states` under returned tensors
+                for more details.
+            output_scores (`bool`, *optional*, defaults to `False`):
+                Whether or not to return the prediction scores. See `scores` under returned tensors for more details.
+            return_dict_in_generate (`bool`, *optional*, defaults to `False`):
+                Whether or not to return a [`~utils.ModelOutput`] instead of a plain tuple.
+            synced_gpus (`bool`, *optional*, defaults to `False`):
+                Whether to continue running the while loop until max_length (needed for ZeRO stage 3)
+            streamer (`BaseStreamer`, *optional*):
+                Streamer object that will be used to stream the generated sequences. Generated tokens are passed
+                through `streamer.put(token_ids)` and the streamer is responsible for any further processing.
+            model_kwargs:
+                Additional model specific keyword arguments will be forwarded to the `forward` function of the model.
+                If model is an encoder-decoder model the kwargs should include `encoder_outputs`.
+
+        Return:
+            [`~generation.GreedySearchDecoderOnlyOutput`], [`~generation.GreedySearchEncoderDecoderOutput`] or
+            `torch.LongTensor`: A `torch.LongTensor` containing the generated tokens (default behaviour) or a
+            [`~generation.GreedySearchDecoderOnlyOutput`] if `model.config.is_encoder_decoder=False` and
+            `return_dict_in_generate=True` or a [`~generation.GreedySearchEncoderDecoderOutput`] if
+            `model.config.is_encoder_decoder=True`.
+
+        Examples:
+
+        ```python
+        >>> from transformers import (
+        ...     AutoTokenizer,
+        ...     AutoModelForCausalLM,
+        ...     LogitsProcessorList,
+        ...     MinLengthLogitsProcessor,
+        ...     StoppingCriteriaList,
+        ...     MaxLengthCriteria,
+        ... )
+
+        >>> tokenizer = AutoTokenizer.from_pretrained("gpt2")
+        >>> model = AutoModelForCausalLM.from_pretrained("gpt2")
+
+        >>> # set pad_token_id to eos_token_id because GPT2 does not have a PAD token
+        >>> model.generation_config.pad_token_id = model.generation_config.eos_token_id
+
+        >>> input_prompt = "It might be possible to"
+        >>> input_ids = tokenizer(input_prompt, return_tensors="pt").input_ids
+
+        >>> # instantiate logits processors
+        >>> logits_processor = LogitsProcessorList(
+        ...     [
+        ...         MinLengthLogitsProcessor(10, eos_token_id=model.generation_config.eos_token_id),
+        ...     ]
+        ... )
+        >>> stopping_criteria = StoppingCriteriaList([MaxLengthCriteria(max_length=20)])
+
+        >>> outputs = model.greedy_search(
+        ...     input_ids, logits_processor=logits_processor, stopping_criteria=stopping_criteria
+        ... )
+
+        >>> tokenizer.batch_decode(outputs, skip_special_tokens=True)
+        ["It might be possible to get a better understanding of the nature of the problem, but it's not"]
+        ```"""
+        # init values
+        logits_processor = logits_processor if logits_processor is not None else LogitsProcessorList()
+        stopping_criteria = stopping_criteria if stopping_criteria is not None else StoppingCriteriaList()
+        if max_length is not None:
+            warnings.warn(
+                "`max_length` is deprecated in this function, use"
+                " `stopping_criteria=StoppingCriteriaList([MaxLengthCriteria(max_length=max_length)])` instead.",
+                UserWarning,
+            )
+            stopping_criteria = validate_stopping_criteria(stopping_criteria, max_length)
+        pad_token_id = pad_token_id if pad_token_id is not None else self.generation_config.pad_token_id
+        eos_token_id = eos_token_id if eos_token_id is not None else self.generation_config.eos_token_id
+        if isinstance(eos_token_id, int):
+            eos_token_id = [eos_token_id]
+        eos_token_id_tensor = torch.tensor(eos_token_id).to(input_ids.device) if eos_token_id is not None else None
+        output_scores = output_scores if output_scores is not None else self.generation_config.output_scores
+        output_attentions = (
+            output_attentions if output_attentions is not None else self.generation_config.output_attentions
+        )
+        output_hidden_states = (
+            output_hidden_states if output_hidden_states is not None else self.generation_config.output_hidden_states
+        )
+        return_dict_in_generate = (
+            return_dict_in_generate
+            if return_dict_in_generate is not None
+            else self.generation_config.return_dict_in_generate
+        )
+
+        # init attention / hidden states / scores tuples
+        scores = () if (return_dict_in_generate and output_scores) else None
+        before = () if (return_dict_in_generate) else None  # Only for activation decoding
+        decoder_attentions = () if (return_dict_in_generate and output_attentions) else None
+        cross_attentions = () if (return_dict_in_generate and output_attentions) else None
+        decoder_hidden_states = () if (return_dict_in_generate and output_hidden_states) else None
+        # NOTE: add entropy or other metrics into the return dict
+        adjust_scores = () if (return_dict_in_generate and output_scores) else None  # Only for activation decoding
+        
+        # if model is an encoder-decoder, retrieve encoder attention weights and hidden states
+        if return_dict_in_generate and self.config.is_encoder_decoder:
+            encoder_attentions = model_kwargs["encoder_outputs"].get("attentions") if output_attentions else None
+            encoder_hidden_states = (
+                model_kwargs["encoder_outputs"].get("hidden_states") if output_hidden_states else None
+            )
+
+        # keep track of which sequences are already finished
+        unfinished_sequences = torch.ones(input_ids.shape[0], dtype=torch.long, device=input_ids.device)
+
+        this_peer_finished = False  # used by synced_gpus only
+
+        if base_layer is not None and candidate_premature_layers is None:
+            early_exit_layers = [base_layer, mature_layer]
+            num_base_layers = 1
+            premature_layer_dist = {}
+        elif candidate_premature_layers is not None:
+            early_exit_layers = candidate_premature_layers + [mature_layer]
+            num_base_layers = len(candidate_premature_layers)
+            premature_layer_dist = {l:0 for l in candidate_premature_layers}
+        else:
+            raise ValueError("You must specify either `base_layer` or `candidate_premature_layers`")
+        
+        while True:
+            if synced_gpus:
+                # Under synced_gpus the `forward` call must continue until all gpus complete their sequence.
+                # The following logic allows an early break if all peers finished generating their sequence
+                this_peer_finished_flag = torch.tensor(0.0 if this_peer_finished else 1.0).to(input_ids.device)
+                # send 0.0 if we finished, 1.0 otherwise
+                dist.all_reduce(this_peer_finished_flag, op=dist.ReduceOp.SUM)
+                # did all peers finish? the reduced sum will be 0.0 then
+                if this_peer_finished_flag.item() == 0.0:
+                    break
+
+            # prepare model inputs
+            model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
+            
+            # forward pass to get next token
+            dict_outputs, outputs = self(
+                **model_inputs,
+                return_dict=True,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+                early_exit_layers=early_exit_layers,
+                info_layer=info_layer,
+            )
+
+            if synced_gpus and this_peer_finished:
+                continue  # don't waste resources running the code we don't need
+
+            if base_layer is not None:
+                base_logits = dict_outputs[base_layer][:, -1, :]
+                final_logits = dict_outputs[mature_layer][:, -1, :]
+                if relative_top > 0.0:
+                    final_logits = self.relative_top_filter(final_logits, relative_top)
+                    base_logits = base_logits.log_softmax(dim=-1)
+                    mask = final_logits[0] < -1e3
+                    base_logits[0][mask] = -1e3
+
+                logits = final_logits - base_logits
+                next_token_logits = logits
+
+            else:
+                final_logits = dict_outputs[mature_layer][:, -1, :] 
+                if relative_top > 0.0:
+                    final_logits = self.relative_top_filter(final_logits, relative_top)
+                    mask = final_logits[0] < -1e3 
+                    index_nontop=torch.argwhere(mask).squeeze()  
+
+                logits = final_logits
+
+                # NOTE: at this stage, logits and final_logits are after softmax!
+
+                ###################################################################### 
+                ########################## ENTROPY STRATEGY ##########################
+                # we only consider the relation between every generated token and all the input sequence tokens
+                # to reduce the inference computation cost, we compute every token's (in total 32000) relation to the input token only once, and use them for all the generated tokens 
+
+                #TODO: for all strategies except for 'entropy', we need to use the info_layer scores
+                if len(before) == 0: # the token is the first generated token
+                    info_layer_score=dict_outputs[info_layer][-1, :, :] # [num_token_in_question, len_token_lib] -> e.g. [62, 32000]
+                    before = (info_layer_score,)      
+                                  
+                    # compute entropy of the info layer
+                    info_layer_probs = F.softmax(torch.t(info_layer_score), dim=1).unsqueeze(0) # info_layer_score: [num_token_in_question, len_token_lib] -> e.g. [1, 250, 32000]
+                    entropy = torch.distributions.Categorical(probs=info_layer_probs, validate_args = False).entropy() #[1,32000]
+                elif len(before) >= 1:
+                    info_layer_score = before[0] # [num_token_in_question, len_token_lib] -> e.g. [62, 32000]
+
+                # we compute the adjust_score to calibrate the original score
+                adjust_score = None
+
+                # mask those tokens whose logits smaller than 1e-3 -> do not change these token's logits
+                final_entropy = entropy.scatter(1, index_nontop.unsqueeze(0), float("Inf")) 
+
+                # use the entropy computed before
+                if alpha != 0:
+                    logits = logits + alpha * (-final_entropy)
+                else:
+                    logits = logits
+
+                adjust_score = -final_entropy
+
+                next_token_logits = logits
+                ########################## ENTROPY STRATEGY END ##########################
+                ##########################################################################
+            
+            # pre-process distribution
+            next_tokens_scores = logits_processor(input_ids, next_token_logits)
+            
+            # Store scores, attentions and hidden_states when required
+            if return_dict_in_generate:
+                if output_scores:
+                    scores += (next_tokens_scores,)
+                
+                before +=(info_layer_score,)
+                if output_attentions:
+                    decoder_attentions += (
+                        (outputs.decoder_attentions,) if self.config.is_encoder_decoder else (outputs.attentions,)
+                    )
+                    if self.config.is_encoder_decoder:
+                        cross_attentions += (outputs.cross_attentions,)
+
+                if output_hidden_states:
+                    decoder_hidden_states += (
+                        (outputs.decoder_hidden_states,)
+                        if self.config.is_encoder_decoder
+                        else (outputs.hidden_states,)
+                    )
+                # NOTE: add entropy or other metrics into the return dict
+                if return_adjust_scores:
+                    adjust_scores += (adjust_score,)
+
+            # argmax
+            next_tokens = torch.argmax(next_tokens_scores, dim=-1)
+
+            # finished sentences should have their next token be a padding token
+            if eos_token_id is not None:
+                if pad_token_id is None:
+                    raise ValueError("If `eos_token_id` is defined, make sure that `pad_token_id` is defined.")
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+
+            # update generated ids, model inputs, and length for next step
+            input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+            if streamer is not None:
+                streamer.put(next_tokens.cpu())
+            model_kwargs = self._update_model_kwargs_for_generation(
+                outputs, model_kwargs, is_encoder_decoder=self.config.is_encoder_decoder
+            )
+
+            # if eos_token was found in one sentence, set sentence to finished
+            if eos_token_id_tensor is not None:
+                unfinished_sequences = unfinished_sequences.mul(
+                    next_tokens.tile(eos_token_id_tensor.shape[0], 1).ne(eos_token_id_tensor.unsqueeze(1)).prod(dim=0)
+                )
+
+            # stop when each sentence is finished, or if we exceed the maximum length
+            if unfinished_sequences.max() == 0 or stopping_criteria(input_ids, scores):
+                if not synced_gpus:
+                    break
+                else:
+                    this_peer_finished = True
+
+        if streamer is not None:
+            streamer.end()
+
+        if return_dict_in_generate:
+            if self.config.is_encoder_decoder:
+                return GreedySearchEncoderDecoderOutput(
+                    sequences=input_ids,
+                    scores=scores,
+                    encoder_attentions=encoder_attentions,
+                    encoder_hidden_states=encoder_hidden_states,
+                    decoder_attentions=decoder_attentions,
+                    cross_attentions=cross_attentions,
+                    decoder_hidden_states=decoder_hidden_states,
+                )
+            else:
+                return GreedySearchDecoderOnlyOutput(
+                    sequences=input_ids,
+                    scores=scores,
+                    attentions=decoder_attentions,
+                    hidden_states=decoder_hidden_states,
+                    # NOTE: add entropy or other metrics into the return dict
+                    premature_layer_dist=premature_layer_dist,
+                    adjust_scores=adjust_scores,
+                )
+        else:
+            return input_ids
+
+    def activation_dola_greedy_decode(
+        self,
+        input_ids: torch.LongTensor,
+        mature_layer: int,
+        base_layer: Optional[int] = None,
+        candidate_premature_layers: Optional[List[int]] = None,
+        relative_top: float = 0.1,
+        logits_processor: Optional[LogitsProcessorList] = None,
+        stopping_criteria: Optional[StoppingCriteriaList] = None,
+        max_length: Optional[int] = None,
+        pad_token_id: Optional[int] = None,
+        eos_token_id: Optional[Union[int, List[int]]] = None,
+        output_attentions: Optional[bool] = None,
+        output_hidden_states: Optional[bool] = None,
+        output_scores: Optional[bool] = None,
+        return_dict_in_generate: Optional[bool] = None,
+        synced_gpus: Optional[bool] = False,
+        streamer: Optional["BaseStreamer"] = None,
+        alpha:Optional[float] = None,
+        info_layer:Optional[int] = None,
+        return_adjust_scores:Optional[bool] = None,
+        **model_kwargs,
+    ) -> Union[GreedySearchOutput, torch.LongTensor]:
+        
+        r"""
+        Generates sequences of token ids for models with a language modeling head using **greedy decoding** and can be
+        used for text-decoder, text-to-text, speech-to-text, and vision-to-text models.
+
+        <Tip warning={true}>
+
+        In most cases, you do not need to call [`~generation.GenerationMixin.greedy_search`] directly. Use generate()
+        instead. For an overview of generation strategies and code examples, check the [following
+        guide](../generation_strategies).
+
+        </Tip>
+
+
+        Parameters:
+            input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+                The sequence used as a prompt for the generation.
+            logits_processor (`LogitsProcessorList`, *optional*):
+                An instance of [`LogitsProcessorList`]. List of instances of class derived from [`LogitsProcessor`]
+                used to modify the prediction scores of the language modeling head applied at each generation step.
+            stopping_criteria (`StoppingCriteriaList`, *optional*):
+                An instance of [`StoppingCriteriaList`]. List of instances of class derived from [`StoppingCriteria`]
+                used to tell if the generation loop should stop.
+
+            max_length (`int`, *optional*, defaults to 20):
+                **DEPRECATED**. Use `logits_processor` or `stopping_criteria` directly to cap the number of generated
+                tokens. The maximum length of the sequence to be generated.
+            pad_token_id (`int`, *optional*):
+                The id of the *padding* token.
+            eos_token_id (`Union[int, List[int]]`, *optional*):
+                The id of the *end-of-sequence* token. Optionally, use a list to set multiple *end-of-sequence* tokens.
+            output_attentions (`bool`, *optional*, defaults to `False`):
+                Whether or not to return the attentions tensors of all attention layers. See `attentions` under
+                returned tensors for more details.
+            output_hidden_states (`bool`, *optional*, defaults to `False`):
+                Whether or not to return the hidden states of all layers. See `hidden_states` under returned tensors
+                for more details.
+            output_scores (`bool`, *optional*, defaults to `False`):
+                Whether or not to return the prediction scores. See `scores` under returned tensors for more details.
+            return_dict_in_generate (`bool`, *optional*, defaults to `False`):
+                Whether or not to return a [`~utils.ModelOutput`] instead of a plain tuple.
+            synced_gpus (`bool`, *optional*, defaults to `False`):
+                Whether to continue running the while loop until max_length (needed for ZeRO stage 3)
+            streamer (`BaseStreamer`, *optional*):
+                Streamer object that will be used to stream the generated sequences. Generated tokens are passed
+                through `streamer.put(token_ids)` and the streamer is responsible for any further processing.
+            model_kwargs:
+                Additional model specific keyword arguments will be forwarded to the `forward` function of the model.
+                If model is an encoder-decoder model the kwargs should include `encoder_outputs`.
+
+        Return:
+            [`~generation.GreedySearchDecoderOnlyOutput`], [`~generation.GreedySearchEncoderDecoderOutput`] or
+            `torch.LongTensor`: A `torch.LongTensor` containing the generated tokens (default behaviour) or a
+            [`~generation.GreedySearchDecoderOnlyOutput`] if `model.config.is_encoder_decoder=False` and
+            `return_dict_in_generate=True` or a [`~generation.GreedySearchEncoderDecoderOutput`] if
+            `model.config.is_encoder_decoder=True`.
+
+        Examples:
+
+        ```python
+        >>> from transformers import (
+        ...     AutoTokenizer,
+        ...     AutoModelForCausalLM,
+        ...     LogitsProcessorList,
+        ...     MinLengthLogitsProcessor,
+        ...     StoppingCriteriaList,
+        ...     MaxLengthCriteria,
+        ... )
+
+        >>> tokenizer = AutoTokenizer.from_pretrained("gpt2")
+        >>> model = AutoModelForCausalLM.from_pretrained("gpt2")
+
+        >>> # set pad_token_id to eos_token_id because GPT2 does not have a PAD token
+        >>> model.generation_config.pad_token_id = model.generation_config.eos_token_id
+
+        >>> input_prompt = "It might be possible to"
+        >>> input_ids = tokenizer(input_prompt, return_tensors="pt").input_ids
+
+        >>> # instantiate logits processors
+        >>> logits_processor = LogitsProcessorList(
+        ...     [
+        ...         MinLengthLogitsProcessor(10, eos_token_id=model.generation_config.eos_token_id),
+        ...     ]
+        ... )
+        >>> stopping_criteria = StoppingCriteriaList([MaxLengthCriteria(max_length=20)])
+
+        >>> outputs = model.greedy_search(
+        ...     input_ids, logits_processor=logits_processor, stopping_criteria=stopping_criteria
+        ... )
+
+        >>> tokenizer.batch_decode(outputs, skip_special_tokens=True)
+        ["It might be possible to get a better understanding of the nature of the problem, but it's not"]
+        ```"""
+        # init values
+        logits_processor = logits_processor if logits_processor is not None else LogitsProcessorList()
+        stopping_criteria = stopping_criteria if stopping_criteria is not None else StoppingCriteriaList()
+        if max_length is not None:
+            warnings.warn(
+                "`max_length` is deprecated in this function, use"
+                " `stopping_criteria=StoppingCriteriaList([MaxLengthCriteria(max_length=max_length)])` instead.",
+                UserWarning,
+            )
+            stopping_criteria = validate_stopping_criteria(stopping_criteria, max_length)
+        pad_token_id = pad_token_id if pad_token_id is not None else self.generation_config.pad_token_id
+        eos_token_id = eos_token_id if eos_token_id is not None else self.generation_config.eos_token_id
+        if isinstance(eos_token_id, int):
+            eos_token_id = [eos_token_id]
+        eos_token_id_tensor = torch.tensor(eos_token_id).to(input_ids.device) if eos_token_id is not None else None
+        output_scores = output_scores if output_scores is not None else self.generation_config.output_scores
+        output_attentions = (
+            output_attentions if output_attentions is not None else self.generation_config.output_attentions
+        )
+        output_hidden_states = (
+            output_hidden_states if output_hidden_states is not None else self.generation_config.output_hidden_states
+        )
+        return_dict_in_generate = (
+            return_dict_in_generate
+            if return_dict_in_generate is not None
+            else self.generation_config.return_dict_in_generate
+        )
+
+        # init attention / hidden states / scores tuples
+        scores = () if (return_dict_in_generate and output_scores) else None
+        before = () if (return_dict_in_generate) else None  # Only for activation decoding
+        decoder_attentions = () if (return_dict_in_generate and output_attentions) else None
+        cross_attentions = () if (return_dict_in_generate and output_attentions) else None
+        decoder_hidden_states = () if (return_dict_in_generate and output_hidden_states) else None
+        # NOTE: add entropy or other metrics into the return dict
+        adjust_scores = () if (return_dict_in_generate and output_scores) else None  # Only for activation decoding
+        
+        # if model is an encoder-decoder, retrieve encoder attention weights and hidden states
+        if return_dict_in_generate and self.config.is_encoder_decoder:
+            encoder_attentions = model_kwargs["encoder_outputs"].get("attentions") if output_attentions else None
+            encoder_hidden_states = (
+                model_kwargs["encoder_outputs"].get("hidden_states") if output_hidden_states else None
+            )
+
+        # keep track of which sequences are already finished
+        unfinished_sequences = torch.ones(input_ids.shape[0], dtype=torch.long, device=input_ids.device)
+
+        this_peer_finished = False  # used by synced_gpus only
+
+        if base_layer is not None and candidate_premature_layers is None:
+            early_exit_layers = [base_layer, mature_layer]
+            num_base_layers = 1
+            premature_layer_dist = {}
+        elif candidate_premature_layers is not None:
+            early_exit_layers = candidate_premature_layers + [mature_layer]
+            num_base_layers = len(candidate_premature_layers)
+            premature_layer_dist = {l:0 for l in candidate_premature_layers}
+        else:
+            raise ValueError("You must specify either `base_layer` or `candidate_premature_layers`")
+        
+        while True:
+            if synced_gpus:
+                # Under synced_gpus the `forward` call must continue until all gpus complete their sequence.
+                # The following logic allows an early break if all peers finished generating their sequence
+                this_peer_finished_flag = torch.tensor(0.0 if this_peer_finished else 1.0).to(input_ids.device)
+                # send 0.0 if we finished, 1.0 otherwise
+                dist.all_reduce(this_peer_finished_flag, op=dist.ReduceOp.SUM)
+                # did all peers finish? the reduced sum will be 0.0 then
+                if this_peer_finished_flag.item() == 0.0:
+                    break
+
+            # prepare model inputs
+            model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
+
+            # forward pass to get next token
+            dict_outputs, outputs = self(
+                **model_inputs,
+                return_dict=True,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+                early_exit_layers=early_exit_layers,
+                info_layer=info_layer,
+            )
+
+            if synced_gpus and this_peer_finished:
+                continue  # don't waste resources running the code we don't need
+
+            if base_layer is not None:
+                base_logits = dict_outputs[base_layer][:, -1, :]
+                final_logits = dict_outputs[mature_layer][:, -1, :]
+                if relative_top > 0.0:
+                    final_logits = self.relative_top_filter(final_logits, relative_top)
+                    base_logits = base_logits.log_softmax(dim=-1)
+                    mask = final_logits[0] < -1e3
+                    base_logits[0][mask] = -1e3
+
+                logits = final_logits - base_logits
+                next_token_logits = logits
+
+            else:
+                # 1. Stacking all premature_layers into a new dimension
+                stacked_premature_layers = torch.stack([dict_outputs[i][:, -1, :] for i in candidate_premature_layers], dim=0)
+
+                # 2. Calculate the softmax values for mature_layer and all premature_layers
+                softmax_mature_layer = F.softmax(dict_outputs[mature_layer][:, -1, :], dim=-1)  # shape: (batch_size, num_features)
+                softmax_premature_layers = F.softmax(stacked_premature_layers, dim=-1)  # shape: (num_premature_layers, batch_size, num_features)
+
+                # 3. Calculate M, the average distribution
+                M = 0.5 * (softmax_mature_layer[None, :, :] + softmax_premature_layers)  # shape: (num_premature_layers, batch_size, num_features)
+
+                # 4. Calculate log-softmax for the KL divergence
+                log_softmax_mature_layer = F.log_softmax(dict_outputs[mature_layer][:, -1, :], dim=-1)  # shape: (batch_size, num_features)
+                log_softmax_premature_layers = F.log_softmax(stacked_premature_layers, dim=-1)  # shape: (num_premature_layers, batch_size, num_features)
+
+                # 5. Calculate the KL divergences and then the JS divergences
+                kl1 = F.kl_div(log_softmax_mature_layer[None, :, :], M, reduction='none').mean(-1)  # shape: (num_premature_layers, batch_size)
+                # 
+                kl2 = F.kl_div(log_softmax_premature_layers, M, reduction='none').mean(-1)  # shape: (num_premature_layers, batch_size)
+                js_divs = 0.5 * (kl1 + kl2)  # shape: (num_premature_layers, batch_size)
+
+                # 6. Reduce the batchmean
+                js_divs = js_divs.mean(-1)  # shape: (num_premature_layers,)
+                premature_layer = candidate_premature_layers[int(js_divs.argmax().cpu().item())]
+                premature_layer_dist[premature_layer] += 1
+                
+                base_logits = dict_outputs[premature_layer][:, -1, :]
+                final_logits = dict_outputs[mature_layer][:, -1, :]
+                if relative_top > 0.0:
+                    final_logits = self.relative_top_filter(final_logits, relative_top)
+                    mask = final_logits[0] < -1e3 
+                    index_nontop=torch.argwhere(mask).squeeze() 
+                logits = final_logits - base_logits
+
+                # NOTE: at this stage, logits and final_logits are after softmax!
+
+                ###################################################################### 
+                ########################## ENTROPY STRATEGY ##########################
+                # we only consider the relation between every generated token and all the input sequence tokens
+                # to reduce the inference computation cost, we compute every token's (in total 32000) relation to the input token only once, and use them for all the generated tokens 
+
+                #TODO: for all strategies except for 'entropy', we need to use the info_layer scores
+                if len(before) == 0: # the token is the first generated token
+                    info_layer_score=dict_outputs[info_layer][-1, :, :] # [num_token_in_question, len_token_lib] -> e.g. [62, 32000]
+                    before = (info_layer_score,)
+
+                    # compute entropy of the info layer
+                    info_layer_probs = F.softmax(torch.t(info_layer_score), dim=1).unsqueeze(0) # info_layer_score: [num_token_in_question, len_token_lib] -> e.g. [1, 250, 32000]
+                    entropy = torch.distributions.Categorical(probs=info_layer_probs, validate_args = False).entropy() #[1,32000]
+                elif len(before) >= 1:
+                    info_layer_score = before[0] # [num_token_in_question, len_token_lib] -> e.g. [62, 32000]
+
+                # we compute the adjust_score to calibrate the original score
+                adjust_score = None
+
+                # mask those tokens whose logits smaller than 1e-3 -> do not change these token's logits
+                final_entropy = entropy.scatter(1, index_nontop.unsqueeze(0), float("Inf")) 
+
+                # use the entropy computed before
+                if alpha != 0:
+                    logits = logits + alpha * (-final_entropy)
+                else:
+                    logits = logits
+
+                adjust_score = -final_entropy
+
+                next_token_logits = logits
+                ########################## ENTROPY STRATEGY END ##########################
+                ##########################################################################
+
+            # pre-process distribution
+            next_tokens_scores = logits_processor(input_ids, next_token_logits)
+            
+            # Store scores, attentions and hidden_states when required
+            if return_dict_in_generate:
+                if output_scores:
+                    scores += (next_tokens_scores,)
+                
+                before +=(info_layer_score,)
+                if output_attentions:
+                    decoder_attentions += (
+                        (outputs.decoder_attentions,) if self.config.is_encoder_decoder else (outputs.attentions,)
+                    )
+                    if self.config.is_encoder_decoder:
+                        cross_attentions += (outputs.cross_attentions,)
+
+                if output_hidden_states:
+                    decoder_hidden_states += (
+                        (outputs.decoder_hidden_states,)
+                        if self.config.is_encoder_decoder
+                        else (outputs.hidden_states,)
+                    )
+                # NOTE: add entropy or other metrics into the return dict
+                if return_adjust_scores:
+                    adjust_scores += (adjust_score,)
+
+            # argmax
+            next_tokens = torch.argmax(next_tokens_scores, dim=-1)
+
+            # finished sentences should have their next token be a padding token
+            if eos_token_id is not None:
+                if pad_token_id is None:
+                    raise ValueError("If `eos_token_id` is defined, make sure that `pad_token_id` is defined.")
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+
+            # update generated ids, model inputs, and length for next step
+            input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+            if streamer is not None:
+                streamer.put(next_tokens.cpu())
+            model_kwargs = self._update_model_kwargs_for_generation(
+                outputs, model_kwargs, is_encoder_decoder=self.config.is_encoder_decoder
+            )
+
+            # if eos_token was found in one sentence, set sentence to finished
+            if eos_token_id_tensor is not None:
+                unfinished_sequences = unfinished_sequences.mul(
+                    next_tokens.tile(eos_token_id_tensor.shape[0], 1).ne(eos_token_id_tensor.unsqueeze(1)).prod(dim=0)
+                )
+
+            # stop when each sentence is finished, or if we exceed the maximum length
+            if unfinished_sequences.max() == 0 or stopping_criteria(input_ids, scores):
+                if not synced_gpus:
+                    break
+                else:
+                    this_peer_finished = True
+
+        if streamer is not None:
+            streamer.end()
+
+        if return_dict_in_generate:
+            if self.config.is_encoder_decoder:
+                return GreedySearchEncoderDecoderOutput(
+                    sequences=input_ids,
+                    scores=scores,
+                    encoder_attentions=encoder_attentions,
+                    encoder_hidden_states=encoder_hidden_states,
+                    decoder_attentions=decoder_attentions,
+                    cross_attentions=cross_attentions,
+                    decoder_hidden_states=decoder_hidden_states,
+                )
+            else:
+                return GreedySearchDecoderOnlyOutput(
+                    sequences=input_ids,
+                    scores=scores,
+                    attentions=decoder_attentions,
+                    hidden_states=decoder_hidden_states,
+                    # NOTE: add entropy or other metrics into the return dict
+                    premature_layer_dist=premature_layer_dist,
+                    adjust_scores=adjust_scores,
+                )
+        else:
+            return input_ids
 
     def greedy_search(
         self,

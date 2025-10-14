@@ -562,22 +562,23 @@ class SLED_DecodedLLM_GSM8K:
         self,
         input_text,
         max_new_tokens=256,
+        do_sample=False,
         top_p=0.95,
         top_k=0,
         temperature=0.8,
+        repetition_penalty=1.0,
         mature_layer=None,
-        premature_layer=None,
         candidate_premature_layers=[],
         mode="VanillaGreedy",
-        verbose=True,
         remove_stop_words=False,
         relative_top=0.1,
         relative_top_value=-1000.0,
-        post_softmax=True,
         evolution_rate=2,
         evolution_scale=10,
         evolution_lower_bound=-1000,
-        en_alpha=0.0,
+        info_layer=None,
+        alpha=0.0,
+        return_adjust_scores=False,
         **kwargs,
     ):
 
@@ -590,6 +591,7 @@ class SLED_DecodedLLM_GSM8K:
                 outputs = self.model.generate(
                     input_ids,
                     max_length=max_len,
+                    do_sample=do_sample,
                     num_return_sequences=1,
                     output_scores=True,
                     return_dict_in_generate=True,
@@ -597,6 +599,7 @@ class SLED_DecodedLLM_GSM8K:
                     top_p=top_p,
                     top_k=top_k,
                     temperature=temperature,
+                    repetition_penalty=repetition_penalty,
                     stopping_criteria=self.stopping_criteria,
                     **kwargs,
                 )
@@ -607,6 +610,7 @@ class SLED_DecodedLLM_GSM8K:
                 outputs = self.model.generate(
                     input_ids,
                     max_length=max_len,
+                    do_sample=do_sample,
                     num_return_sequences=1,
                     output_scores=True,
                     return_dict_in_generate=True,
@@ -614,11 +618,148 @@ class SLED_DecodedLLM_GSM8K:
                     top_p=top_p,
                     top_k=top_k,
                     temperature=temperature,
+                    repetition_penalty=repetition_penalty,
                     stopping_criteria=self.stopping_criteria,
                     relative_top=relative_top,
                     mature_layer=mature_layer,
-                    premature_layer=None,
                     candidate_premature_layers=candidate_premature_layers,
+                    **kwargs,
+                )
+                premature_layer_dist = outputs.premature_layer_dist
+
+            elif mode == "activation_dola":
+                assert mature_layer is not None, "mature_layer must be specified"
+                assert candidate_premature_layers is not None, "candidate_premature_layers must be specified"
+                outputs = self.model.generate(
+                    input_ids,
+                    max_length=max_len,
+                    do_sample=do_sample,
+                    num_return_sequences=1,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                    dola_decoding=True,
+                    top_p=top_p,
+                    top_k=top_k,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    stopping_criteria=self.stopping_criteria,
+                    relative_top=relative_top,
+                    mature_layer=mature_layer,
+                    candidate_premature_layers=candidate_premature_layers,
+                    alpha=alpha,
+                    activation_decoding=True,
+                    info_layer=info_layer,
+                    return_adjust_scores=return_adjust_scores,
+                    **kwargs,
+                )
+                premature_layer_dist = outputs.premature_layer_dist
+            
+            elif mode == "activation":
+                assert mature_layer is not None, "mature_layer must be specified"
+                assert candidate_premature_layers is not None, "candidate_premature_layers must be specified"
+                outputs = self.model.generate(
+                    input_ids,
+                    max_length=max_len,
+                    do_sample=do_sample,
+                    num_return_sequences=1,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                    top_p=top_p,
+                    top_k=top_k,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    stopping_criteria=self.stopping_criteria,
+                    relative_top=relative_top,
+                    mature_layer=mature_layer,
+                    candidate_premature_layers=candidate_premature_layers,
+                    alpha=alpha,
+                    activation_decoding=True,
+                    info_layer=info_layer,
+                    return_adjust_scores=return_adjust_scores,
+                    **kwargs,
+                )
+                premature_layer_dist = outputs.premature_layer_dist
+
+            elif mode == "END":
+                assert mature_layer is not None, "mature_layer must be specified"
+                assert candidate_premature_layers is not None, "candidate_premature_layers must be specified"
+                outputs = self.model.generate(
+                    input_ids,
+                    max_length=max_len,
+                    do_sample=do_sample,
+                    num_return_sequences=1,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                    top_p=top_p,
+                    top_k=top_k,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    stopping_criteria=self.stopping_criteria,
+                    relative_top=relative_top,
+                    mature_layer=mature_layer,
+                    candidate_premature_layers=candidate_premature_layers,
+                    alpha=alpha,
+                    end_decoding=True,
+                    **kwargs,
+                )
+                premature_layer_dist = outputs.premature_layer_dist
+
+            elif mode == "activation_SLED":
+                assert mature_layer is not None, "mature_layer must be specified"
+                assert candidate_premature_layers is not None, "candidate_premature_layers must be specified"
+                outputs = self.model.generate(
+                    input_ids,
+                    max_length=max_len,
+                    do_sample=do_sample,
+                    num_return_sequences=1,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                    top_p=top_p,
+                    top_k=top_k,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    stopping_criteria=self.stopping_criteria,
+                    relative_top=relative_top,
+                    mature_layer=mature_layer,
+                    candidate_premature_layers=candidate_premature_layers,
+                    relative_top_value=relative_top_value,
+                    sled_decoding=True,
+                    evolution_rate=evolution_rate,
+                    evolution_scale=evolution_scale,
+                    evolution_lower_bound=evolution_lower_bound,
+                    alpha=alpha,
+                    activation_decoding=True,
+                    info_layer=info_layer,
+                    return_adjust_scores=return_adjust_scores,
+                    **kwargs,
+                )
+                premature_layer_dist = outputs.premature_layer_dist
+
+            elif mode == "END_SLED":
+                assert mature_layer is not None, "mature_layer must be specified"
+                assert candidate_premature_layers is not None, "candidate_premature_layers must be specified"
+                outputs = self.model.generate(
+                    input_ids,
+                    max_length=max_len,
+                    do_sample=do_sample,
+                    num_return_sequences=1,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                    top_p=top_p,
+                    top_k=top_k,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    stopping_criteria=self.stopping_criteria,
+                    relative_top=relative_top,
+                    mature_layer=mature_layer,
+                    candidate_premature_layers=candidate_premature_layers,
+                    relative_top_value=relative_top_value,
+                    sled_decoding=True,
+                    evolution_rate=evolution_rate,
+                    evolution_scale=evolution_scale,
+                    evolution_lower_bound=evolution_lower_bound,
+                    alpha=alpha,
+                    end_decoding=True,
                     **kwargs,
                 )
                 premature_layer_dist = outputs.premature_layer_dist
@@ -629,23 +770,23 @@ class SLED_DecodedLLM_GSM8K:
                 outputs = self.model.generate(
                     input_ids,
                     max_length=max_len,
+                    do_sample=do_sample,
                     num_return_sequences=1,
                     output_scores=True,
                     return_dict_in_generate=True,
                     top_p=top_p,
                     top_k=top_k,
                     temperature=temperature,
+                    repetition_penalty=repetition_penalty,
                     stopping_criteria=self.stopping_criteria,
                     relative_top=relative_top,
                     mature_layer=mature_layer,
-                    premature_layer=None,
                     candidate_premature_layers=candidate_premature_layers,
                     relative_top_value=relative_top_value,
                     sled_decoding=True,
                     evolution_rate=evolution_rate,
                     evolution_scale=evolution_scale,
                     evolution_lower_bound=evolution_lower_bound,
-                    en_alpha=en_alpha,
                     **kwargs,
                 )
                 premature_layer_dist = outputs.premature_layer_dist

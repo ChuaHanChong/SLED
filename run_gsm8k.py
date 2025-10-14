@@ -35,10 +35,11 @@ if __name__ == "__main__":
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--retry", type=int, default=1)
-    parser.add_argument("--decoding_method", type=str, default="VanillaGreedy", choices=["VanillaGreedy", "SLED", "dola"])
+    parser.add_argument("--decoding_method", type=str, default="VanillaGreedy", choices=["VanillaGreedy", "SLED", "dola", "activation", "activation_dola", "END", "END_SLED", "activation_SLED"])
     parser.add_argument("--evolution_rate", type=float, default=2)
     parser.add_argument("--evolution_scale", type=int, default=10)
-    parser.add_argument("--en_alpha", type=float, default=0.0)
+    parser.add_argument("--alpha", type=float, default=0.0)
+    parser.add_argument("--return_adjust_scores", type=bool, default=True)
 
     args = parser.parse_args()
     model_name = args.model_name
@@ -57,6 +58,7 @@ if __name__ == "__main__":
         print("Vanilla greedy decoding from the final layer", flush=True)
         mature_layer = None
         candidate_premature_layers = None
+        info_layer = None
 
     else:
         if args.early_exit_layers is None:
@@ -67,6 +69,11 @@ if __name__ == "__main__":
         print(f"MODE: {args.decoding_method} decoding with the final layer: {early_exit_layers[-1]} and premature layers: {early_exit_layers[:-1]}")
         mature_layer = early_exit_layers[-1]
         candidate_premature_layers = early_exit_layers[:-1]
+
+        if "activation" in args.decoding_method:
+            info_layer = mature_layer
+        else:
+            info_layer = None
 
     answers = []
     result_dict = {"is_correct": [], "model_answer": [], "model_completion": [], "full_input_text": []}
@@ -86,7 +93,9 @@ if __name__ == "__main__":
             relative_top_value=args.relative_top_value,
             evolution_rate=args.evolution_rate,
             evolution_scale=args.evolution_scale,
-            en_alpha=args.en_alpha,
+            info_layer=info_layer,
+            alpha=args.alpha,
+            return_adjust_scores=args.return_adjust_scores
         )
         model_completion, c_dist = llm.generate(input_text, **generate_kwargs)
         model_answer = clean_answer(model_completion)
