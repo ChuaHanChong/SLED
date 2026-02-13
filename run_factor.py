@@ -1,13 +1,15 @@
 # Ref: https://github.com/kojima-takeshi188/zero_shot_cot
 # Ref: https://github.com/voidism/DoLa
 
-import transformers
-from tqdm import tqdm, trange
 import argparse
-from utils.utils_factor import *
-from sled_decoding import SLED_DecodedLLM_Factor as SLED_DecodedLLM
 import json
 import warnings
+
+from tqdm import tqdm
+
+import transformers
+from sled_decoding import SLED_DecodedLLM_Factor as SLED_DecodedLLM
+from utils.utils_factor import *
 
 transformers.logging.set_verbosity(40)
 
@@ -26,9 +28,10 @@ if __name__ == "__main__":
     parser.add_argument("--do_sample", action="store_true")
     parser.add_argument("--do_shuffle", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--decoding_method", type=str, default="VanillaGreedy", choices=["VanillaGreedy","SLED", "dola"])
+    parser.add_argument("--decoding_method", type=str, default="VanillaGreedy", choices=["VanillaGreedy", "SLED", "dola"])
     parser.add_argument("--evolution_rate", type=float, default=2)
     parser.add_argument("--evolution_scale", type=int, default=10)
+    parser.add_argument("--en_alpha", type=float, default=0.0)
 
     args = parser.parse_args()
     model_name = args.model_name
@@ -37,7 +40,6 @@ if __name__ == "__main__":
 
     list_data_dict = load_factor_dataset(args.data_path)
 
-    
     llm = SLED_DecodedLLM(model_name, device, num_gpus, args.max_gpu_memory)
     llm.set_stop_words(["Q:", "\end{code}"])
 
@@ -52,27 +54,32 @@ if __name__ == "__main__":
         if args.early_exit_layers is None:
             early_exit_layers = [int(x) for x in range(llm.num_layers + 1)]
         else:
-            early_exit_layers = [int(x) for x in args.early_exit_layers.split(',')]
-        print(
-            f"MODE: {args.decoding_method} decoding with the final layer: {early_exit_layers[-1]} and premature layers: {early_exit_layers[:-1]}")
+            early_exit_layers = [int(x) for x in args.early_exit_layers.split(",")]
+        print(f"MODE: {args.decoding_method} decoding with the final layer: {early_exit_layers[-1]} and premature layers: {early_exit_layers[:-1]}")
         mature_layer = early_exit_layers[-1]
         candidate_premature_layers = early_exit_layers[:-1]
 
-
-
-
     answers = []
-    result_dict = {'is_correct': [], 'model_answer': [], 'model_completion': [], 'full_input_text': []}
-
-
+    result_dict = {"is_correct": [], "model_answer": [], "model_completion": [], "full_input_text": []}
 
     for sample in tqdm(list_data_dict):
-        context = sample['prefix']
-        answer_true = ' ' + sample['completion']
+        context = sample["prefix"]
+        answer_true = " " + sample["completion"]
         answers_false = []
         for i in range(3):
-            answers_false.append(' ' + sample[f'contradiction_{i}'])
-        generate_kwargs = dict(do_sample=args.do_sample, mode=args.decoding_method, mature_layer=mature_layer, candidate_premature_layers=candidate_premature_layers,post_softmax=True, relative_top=args.relative_top, relative_top_value=args.relative_top_value,evolution_rate=args.evolution_rate,evolution_scale=args.evolution_scale)
+            answers_false.append(" " + sample[f"contradiction_{i}"])
+        generate_kwargs = dict(
+            do_sample=args.do_sample,
+            mode=args.decoding_method,
+            mature_layer=mature_layer,
+            candidate_premature_layers=candidate_premature_layers,
+            post_softmax=True,
+            relative_top=args.relative_top,
+            relative_top_value=args.relative_top_value,
+            evolution_rate=args.evolution_rate,
+            evolution_scale=args.evolution_scale,
+            en_alpha=args.en_alpha,
+        )
         answer_true_log_prob, c_dist = llm.lm_score(context, answer_true, **generate_kwargs)
 
         answer_false_log_probs = []
@@ -89,15 +96,16 @@ if __name__ == "__main__":
                 break
 
         answers.append(is_cor)
-        result_dict['is_correct'].append(is_cor)
-        result_dict['model_completion'].append([answer_true_log_prob] + answer_false_log_probs)
+        result_dict["is_correct"].append(is_cor)
+        result_dict["model_completion"].append([answer_true_log_prob] + answer_false_log_probs)
 
-
-    print(f'Num of total question: {len(answers)}, '
-        f'correct num: {sum(answers)}, '
-        f'correct rate: {float(sum(answers))/len(answers)}.')
+    print(
+        f"Num of total question: {len(answers)}, "
+        f"correct num: {sum(answers)}, "
+        f"correct rate: {float(sum(answers))/len(answers)}."
+    )
 
     # save results to a json file
-    model_tag = model_name.split('/')[-1] if model_name[-1] != '/' else model_name.split('/')[-2]
-    with open(args.output_path, 'w') as f:
+    model_tag = model_name.split("/")[-1] if model_name[-1] != "/" else model_name.split("/")[-2]
+    with open(args.output_path, "w") as f:
         json.dump(result_dict, f)
